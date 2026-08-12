@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 
-from .models import Project, Repository, utc_now
+from .models import Project, Repository, sanitize_repository_locator, utc_now
 
 
 MIGRATION_1 = """
@@ -213,6 +213,7 @@ def apply_migrations(
                 (version, utc_now().isoformat()),
             )
         _sync_legacy_projects(connection, project_id=legacy_project_id)
+        _sanitize_repository_locators(connection)
         if owns_transaction:
             connection.commit()
         else:
@@ -314,14 +315,26 @@ def _sync_legacy_projects(
 
 def _legacy_remote_hint(value: object) -> str:
     raw = str(value or "").strip()
-    is_windows_path = len(raw) >= 3 and raw[1] == ":" and raw[2] in {"/", "\\"}
-    if (
-        not raw
-        or raw.startswith(("/", "file://", "~/", "\\\\"))
-        or is_windows_path
-    ):
-        return "legacy:unresolved"
-    return raw
+    return sanitize_repository_locator(raw) or "legacy:unresolved"
+
+
+def _sanitize_repository_locators(connection: sqlite3.Connection) -> None:
+    if not _table_exists(connection, "repositories"):
+        return
+    rows = connection.execute(
+        "SELECT entity_id, payload_json FROM repositories ORDER BY entity_id"
+    ).fetchall()
+    for entity_id, raw_payload in rows:
+        payload = json.loads(raw_payload)
+        current = str(payload.get("locator") or "")
+        sanitized = sanitize_repository_locator(current) or "legacy:unresolved"
+        if sanitized == current:
+            continue
+        payload["locator"] = sanitized
+        connection.execute(
+            "UPDATE repositories SET payload_json = ? WHERE entity_id = ?",
+            (json.dumps(payload, sort_keys=True, separators=(",", ":")), entity_id),
+        )
 
 
 __all__ = ["CURRENT_SCHEMA_VERSION", "apply_migrations", "configure_connection"]

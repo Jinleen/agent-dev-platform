@@ -11,8 +11,10 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import PurePosixPath
+import re
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 
@@ -85,6 +87,8 @@ def _normalize_relative(value: str, *, field_name: str, allow_root: bool = False
         raise ValueError(f"{field_name} must be repository-relative")
     path = PurePosixPath(raw)
     parts = path.parts
+    if parts and ":" in parts[0]:
+        raise ValueError(f"{field_name} must be repository-relative")
     if not parts or parts == (".",):
         if allow_root:
             return "."
@@ -113,7 +117,14 @@ def _scope_overlaps(left: str, right: str) -> bool:
     return left.startswith(right + "/") or right.startswith(left + "/")
 
 
-def _normalize_scopes(values: Iterable[str], *, field_name: str) -> tuple[str, ...]:
+def _normalize_scopes(
+    values: Iterable[str], *, field_name: str = "allowed_write_scope"
+) -> tuple[str, ...]:
+    if isinstance(values, str):
+        raise ValueError("allowed_write_scopes must be a non-empty list")
+    values = tuple(values)
+    if not values:
+        raise ValueError("allowed_write_scopes must be a non-empty list")
     normalized = sorted(
         {_normalize_relative(value, field_name=field_name, allow_root=True) for value in values},
         key=lambda value: (value != ".", value.count("/"), value),
@@ -124,6 +135,55 @@ def _normalize_scopes(values: Iterable[str], *, field_name: str) -> tuple[str, .
             continue
         result.append(candidate)
     return tuple(result)
+
+
+def _scope_contains(parent: str, scope: str) -> bool:
+    return parent == "." or scope == parent or scope.startswith(parent + "/")
+
+
+def sanitize_repository_locator(value: str) -> str:
+    """Return a portable locator without credentials or machine-local state."""
+
+    raw = value.strip()
+    lowered = raw.lower()
+    if not raw or raw.startswith(("/", "~/", "\\\\")) or lowered.startswith("file:"):
+        return ""
+    if len(raw) >= 3 and raw[1] == ":" and raw[2] in {"/", "\\"}:
+        return ""
+    if "://" not in raw:
+        if re.match(r"^[^\s/:]+::", raw):
+            return ""
+        match = re.fullmatch(
+            r"(?:(?P<username>[^@:/\\\s]+)@)?"
+            r"(?P<host>\[[^\]]+\]|[^@:/\\\s]+):(?P<path>.+)",
+            raw,
+        )
+        if match is None:
+            return ""
+        path = match.group("path").split("?", 1)[0].split("#", 1)[0]
+        if not path:
+            return ""
+        username = match.group("username")
+        host = match.group("host")
+        authority = f"{username}@{host}" if username else host
+        return f"{authority}:{path}"
+    parsed = urlsplit(raw)
+    if parsed.scheme not in {"http", "https", "ssh", "git"}:
+        return ""
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port:
+        host = f"{host}:{port}"
+    username = parsed.username if parsed.scheme == "ssh" else None
+    netloc = f"{username}@{host}" if username else host
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
 class RunStatus(StrEnum):
@@ -312,6 +372,7 @@ class Repository(Snapshot):
     repository_id: str = field(default_factory=lambda: new_id("repo"))
     default_branch: str = "main"
     base_sha: str | None = None
+    fingerprint: str | None = None
     revision: int = 0
     created_at: datetime = field(default_factory=utc_now)
 
@@ -324,10 +385,14 @@ class Repository(Snapshot):
         _required(self.locator, "locator")
         _required(self.repository_id, "repository_id")
         _required(self.default_branch, "default_branch")
-        if self.locator.startswith("/") or self.locator.startswith("file://"):
-            raise ValueError("locator must not contain a machine absolute path")
+        locator = sanitize_repository_locator(self.locator)
+        if not locator:
+            raise ValueError("locator must be portable and credential-safe")
+        object.__setattr__(self, "locator", locator)
         if self.revision < 0:
             raise ValueError("revision must be non-negative")
+        if self.fingerprint is not None:
+            _required(self.fingerprint, "fingerprint")
         object.__setattr__(self, "created_at", _utc(self.created_at))
 
 
@@ -354,6 +419,7 @@ class ProjectBinding(Snapshot):
     project_id: str
     repository_id: str
     absolute_path: str
+    repository_fingerprint: str | None = None
     binding_id: str = field(default_factory=lambda: new_id("binding"))
     revision: int = 0
     bound_at: datetime = field(default_factory=utc_now)
@@ -370,6 +436,8 @@ class ProjectBinding(Snapshot):
             raise ValueError("absolute_path must be absolute")
         if self.revision < 0:
             raise ValueError("revision must be non-negative")
+        if self.repository_fingerprint is not None:
+            _required(self.repository_fingerprint, "repository_fingerprint")
         object.__setattr__(self, "bound_at", _utc(self.bound_at))
 
     def rebind(self, absolute_path: str, *, at: datetime | None = None) -> ProjectBinding:
@@ -524,6 +592,14 @@ class TaskContract(Snapshot):
     title: str = ""
     created_at: datetime = field(default_factory=utc_now)
 
+    @staticmethod
+    def normalize_write_scopes(values: Iterable[str]) -> tuple[str, ...]:
+        return _normalize_scopes(values)
+
+    @staticmethod
+    def scope_contains(parent: str, scope: str) -> bool:
+        return _scope_contains(parent, scope)
+
     def __post_init__(self) -> None:
         _required(self.repository_id, "repository_id")
         _required(self.project_id, "project_id")
@@ -536,7 +612,7 @@ class TaskContract(Snapshot):
         scopes = _tuple(self.allowed_write_scopes, "allowed_write_scopes")
         if not scopes:
             raise ValueError("allowed_write_scopes must not be empty")
-        normalized = _normalize_scopes(scopes, field_name="allowed_write_scope")
+        normalized = self.normalize_write_scopes(scopes)
         object.__setattr__(self, "allowed_write_scopes", normalized)
         criteria = _tuple(self.acceptance_criteria, "acceptance_criteria")
         if not criteria or any(not isinstance(c, str) or not c.strip() for c in criteria):
@@ -613,15 +689,18 @@ class ContextSource(Snapshot):
     revision: str
     hash: str
     trust: TrustLevel | str
+    scope: str = "project"
+    content: Mapping[str, Any] | str | tuple[Any, ...] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        for name, value in (("source_id", self.source_id), ("revision", self.revision), ("hash", self.hash), ("trust", self.trust)):
+        for name, value in (("source_id", self.source_id), ("revision", self.revision), ("hash", self.hash), ("trust", self.trust), ("scope", self.scope)):
             _required(value, name)
         try:
             trust = TrustLevel(self.trust)
         except ValueError as exc:
             raise ValueError("trust must be a supported TrustLevel") from exc
         object.__setattr__(self, "trust", trust)
+        object.__setattr__(self, "content", _freeze(self.content))
 
 
 @dataclass(frozen=True)

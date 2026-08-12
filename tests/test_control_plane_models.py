@@ -67,6 +67,24 @@ class ControlPlaneModelTests(unittest.TestCase):
         self.assertEqual(moved.project_id, project_b.project_id)
         self.assertEqual(moved.repository_id, repo_b.repository_id)
 
+    def test_repository_locator_is_sanitized_at_the_model_boundary(self) -> None:
+        repository = Repository(
+            name="safe",
+            locator="https://user:password@example.test/org/app.git?token=hidden#fragment",
+        )
+
+        self.assertEqual(repository.locator, "https://example.test/org/app.git")
+        for locator in (
+            "file:///tmp/repository",
+            "/tmp/repository",
+            "ext::helper repo",
+            "custom::helper repo",
+        ):
+            with self.subTest(locator=locator), self.assertRaisesRegex(
+                ValueError, "portable and credential-safe"
+            ):
+                Repository(name="unsafe", locator=locator)
+
     def test_project_relative_root_rejects_empty_parent_escape_and_absolute(self) -> None:
         for value in ("", "..", "../outside", "/absolute", "apps/../../outside"):
             with self.subTest(value=value):
@@ -153,6 +171,16 @@ class ControlPlaneModelTests(unittest.TestCase):
                                 acceptance_criteria=("tests pass",), output_contract={"format": "patch"})
         self.assertEqual(contract.allowed_write_scopes, ("src",))
         self.assertEqual(contract.to_dict()["base_revision"], "sha")
+
+        self.assertEqual(
+            TaskContract.normalize_write_scopes(
+                ("src/main.py", "src", "src", "docs\\guide")
+            ),
+            ("src", "docs/guide"),
+        )
+        for unsafe in (("../outside",), ("C:\\work",), ("/tmp",)):
+            with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
+                TaskContract.normalize_write_scopes(unsafe)
 
     def test_task_contract_rejects_overlapping_scopes_without_dependency(self) -> None:
         first = TaskContract(repository_id="repo_1", project_id="project_1", base_revision="sha",

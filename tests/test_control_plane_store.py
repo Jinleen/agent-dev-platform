@@ -1,4 +1,5 @@
 import sqlite3
+import json
 import tempfile
 import threading
 import unittest
@@ -136,6 +137,66 @@ class ControlPlaneStoreTests(unittest.TestCase):
 
         self.assertEqual(repository.locator, "legacy:unresolved")
         self.assertEqual(store.get(Project, "legacy_local").repository_id, repository.repository_id)
+
+    def test_legacy_remote_credentials_are_sanitized_during_projection(self) -> None:
+        legacy = SQLiteStore(self.db_path)
+        legacy.initialize()
+        legacy.save_project(
+            LegacyProject(
+                "legacy_secret",
+                "Secret",
+                "https://user:password@example.test/app.git?token=hidden",
+            )
+        )
+        legacy.close()
+
+        store = self._initialize()
+        repository = next(
+            item for item in store.query(Repository) if item.name == "Secret"
+        )
+
+        self.assertEqual(repository.locator, "https://example.test/app.git")
+
+    def test_existing_legacy_repository_locator_is_sanitized_before_export(self) -> None:
+        legacy = SQLiteStore(self.db_path)
+        legacy.initialize()
+        legacy.save_project(
+            LegacyProject("legacy_secret", "Secret", "https://example.test/app.git")
+        )
+        legacy.close()
+
+        store = self._initialize()
+        repository = store.query(Repository)[0]
+        store.close()
+        connection = sqlite3.connect(self.db_path)
+        payload = repository.to_dict()
+        payload["locator"] = (
+            "https://user:password@example.test/app.git?token=hidden#fragment"
+        )
+        connection.execute(
+            "UPDATE repositories SET payload_json = ? WHERE entity_id = ?",
+            (json.dumps(payload, sort_keys=True, separators=(",", ":")), repository.repository_id),
+        )
+        connection.commit()
+        connection.close()
+
+        reopened = SQLiteControlPlaneStore(self.db_path)
+        reopened.initialize()
+        self.addCleanup(reopened.close)
+        exported = list(reopened.iter_export_records())
+        raw = repr(exported)
+
+        self.assertNotIn("password", raw)
+        self.assertNotIn("token=hidden", raw)
+        repository_record = next(
+            record
+            for record in exported
+            if record.get("entity_type") == "Repository"
+        )
+        self.assertEqual(
+            repository_record["payload"]["locator"],
+            "https://example.test/app.git",
+        )
 
     def test_legacy_project_created_while_running_is_immediately_projected(self) -> None:
         legacy = SQLiteStore(self.db_path)
