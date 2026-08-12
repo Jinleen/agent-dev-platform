@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_dev_platform.agents.stubs import PlannerAgentStub, ReviewerAgentStub, TesterAgentStub
+from agent_dev_platform.control_plane.sqlite_store import SQLiteControlPlaneStore
+from agent_dev_platform.control_plane.store import ControlPlaneStore
 from agent_dev_platform.integrations.feishu import MemoryFeishuClient
 from agent_dev_platform.models import Project, TestResult, TestResultStatus
 from agent_dev_platform.orchestrator import AgentOrchestrator, CreateTaskRequest
@@ -17,6 +19,7 @@ from agent_dev_platform.store import InMemoryStore
 class ControlService:
     orchestrator: AgentOrchestrator
     feishu: MemoryFeishuClient
+    control_plane_store: ControlPlaneStore | None = None
 
     @classmethod
     def in_memory(cls, scripts_dir: str | Path) -> ControlService:
@@ -25,11 +28,26 @@ class ControlService:
     @classmethod
     def sqlite(cls, db_path: str | Path, scripts_dir: str | Path) -> ControlService:
         store = SQLiteStore(db_path)
-        store.initialize()
-        return cls.from_store(store, scripts_dir)
+        control_plane_store: SQLiteControlPlaneStore | None = None
+        try:
+            store.initialize()
+            control_plane_store = SQLiteControlPlaneStore(db_path)
+            control_plane_store.initialize()
+        except BaseException:
+            if control_plane_store is not None:
+                control_plane_store.close()
+            store.close()
+            raise
+        return cls.from_store(store, scripts_dir, control_plane_store=control_plane_store)
 
     @classmethod
-    def from_store(cls, store: Any, scripts_dir: str | Path) -> ControlService:
+    def from_store(
+        cls,
+        store: Any,
+        scripts_dir: str | Path,
+        *,
+        control_plane_store: ControlPlaneStore | None = None,
+    ) -> ControlService:
         feishu = MemoryFeishuClient()
         orchestrator = AgentOrchestrator(
             store=store,
@@ -39,7 +57,22 @@ class ControlService:
             tester=TesterAgentStub(),
             reviewer=ReviewerAgentStub(),
         )
-        return cls(orchestrator=orchestrator, feishu=feishu)
+        return cls(
+            orchestrator=orchestrator,
+            feishu=feishu,
+            control_plane_store=control_plane_store,
+        )
+
+    def close(self) -> None:
+        try:
+            if self.control_plane_store is not None:
+                close_control_plane = getattr(self.control_plane_store, "close", None)
+                if close_control_plane is not None:
+                    close_control_plane()
+        finally:
+            close_legacy = getattr(self.orchestrator.store, "close", None)
+            if close_legacy is not None:
+                close_legacy()
 
     def health(self) -> dict[str, Any]:
         return {"status": "ok", "component": "control-service"}

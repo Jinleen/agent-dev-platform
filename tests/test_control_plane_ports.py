@@ -92,13 +92,31 @@ class FakeStore:
     def append_event(self, event: Event) -> Event:
         return event
 
-    def acquire_lease(self, lease: Any, *, expected_revision: int | None = None) -> Any:
+    def acquire_lease(
+        self,
+        lease: Any,
+        *,
+        expected_revision: int | None = None,
+        fencing_token: int,
+    ) -> Any:
         return lease
 
-    def renew_lease(self, lease: Any, *, expected_revision: int) -> Any:
+    def renew_lease(
+        self,
+        lease: Any,
+        *,
+        expected_revision: int,
+        fencing_token: int,
+    ) -> Any:
         return lease
 
-    def release_lease(self, lease: Any, *, expected_revision: int) -> Any:
+    def release_lease(
+        self,
+        lease: Any,
+        *,
+        expected_revision: int,
+        fencing_token: int,
+    ) -> Any:
         return lease
 
 

@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 from agent_dev_platform.control_service import ControlService
 from agent_dev_platform.models import Project
@@ -38,6 +40,16 @@ class ControlServiceTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "passed")
         self.assertEqual(service.get_task(task["task_id"])["status"], "passed")
+
+    def test_sqlite_service_exposes_control_plane_store_on_same_database(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.sqlite"
+            service = ControlService.sqlite(db_path, "scripts/remote")
+            self.addCleanup(service.close)
+
+            self.assertIsNotNone(service.control_plane_store)
+            self.assertEqual(service.control_plane_store.db_path, db_path)
+            self.assertEqual(service.control_plane_store.schema_diagnostics()["schema_version"], 1)
 
 
 if __name__ == "__main__":

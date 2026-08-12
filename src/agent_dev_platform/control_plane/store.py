@@ -43,13 +43,31 @@ class ControlPlaneStore(Protocol):
     def append_event(self, event: Event) -> Event:
         ...
 
-    def acquire_lease(self, lease: Lease, *, expected_revision: int | None = None) -> Lease | None:
+    def acquire_lease(
+        self,
+        lease: Lease,
+        *,
+        expected_revision: int | None = None,
+        fencing_token: int,
+    ) -> Lease | None:
         ...
 
-    def renew_lease(self, lease: Lease, *, expected_revision: int) -> Lease | None:
+    def renew_lease(
+        self,
+        lease: Lease,
+        *,
+        expected_revision: int,
+        fencing_token: int,
+    ) -> Lease | None:
         ...
 
-    def release_lease(self, lease: Lease, *, expected_revision: int) -> Lease | None:
+    def release_lease(
+        self,
+        lease: Lease,
+        *,
+        expected_revision: int,
+        fencing_token: int,
+    ) -> Lease | None:
         ...
 
 

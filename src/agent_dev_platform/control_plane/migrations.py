@@ -1,0 +1,327 @@
+"""Versioned SQLite schema and legacy-project backfill for the control plane."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+from .models import Project, Repository, utc_now
+
+
+MIGRATION_1 = """
+CREATE TABLE IF NOT EXISTS workspaces (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repositories (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS projects_repository_idx ON projects(repository_id);
+CREATE TABLE IF NOT EXISTS project_bindings (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(entity_id),
+    project_id TEXT NOT NULL REFERENCES projects(entity_id),
+    repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    absolute_path TEXT,
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_bindings_project_idx ON project_bindings(project_id);
+CREATE TABLE IF NOT EXISTS legacy_project_bindings (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL UNIQUE REFERENCES projects(entity_id),
+    repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkouts (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    project_id TEXT REFERENCES projects(entity_id),
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(entity_id),
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_contracts (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    project_id TEXT NOT NULL REFERENCES projects(entity_id),
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS work_items (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    run_id TEXT REFERENCES runs(entity_id),
+    task_contract_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS work_items_run_idx ON work_items(run_id);
+CREATE TABLE IF NOT EXISTS instruction_manifests (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_bundles (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    work_item_id TEXT NOT NULL REFERENCES work_items(entity_id),
+    status TEXT NOT NULL,
+    fencing_token INTEGER,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attempts_work_item_idx ON attempts(work_item_id);
+CREATE TABLE IF NOT EXISTS leases (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    work_item_id TEXT NOT NULL REFERENCES work_items(entity_id),
+    attempt_id TEXT NOT NULL REFERENCES attempts(entity_id),
+    context_bundle_id TEXT NOT NULL REFERENCES context_bundles(entity_id),
+    holder TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS leases_one_active_per_work_item
+    ON leases(work_item_id) WHERE status = 'active';
+CREATE TABLE IF NOT EXISTS artifacts (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS artifacts_hash_idx ON artifacts(content_hash);
+CREATE TABLE IF NOT EXISTS handoffs (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    attempt_id TEXT NOT NULL REFERENCES attempts(entity_id),
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approval_requests (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    repository_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approval_grants (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    request_id TEXT NOT NULL,
+    repository_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    fencing_token INTEGER,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS daemon_instances (
+    activation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL UNIQUE,
+    active INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(instance_id, epoch)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS daemon_one_active ON daemon_instances(active) WHERE active = 1;
+CREATE TABLE IF NOT EXISTS events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    entity_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_entity_idx ON events(entity_id, sequence);
+CREATE TABLE IF NOT EXISTS idempotent_commands (
+    command_id TEXT PRIMARY KEY,
+    payload_digest TEXT NOT NULL,
+    result_type TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+MIGRATIONS = ((1, MIGRATION_1),)
+CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+def configure_connection(connection: sqlite3.Connection, *, busy_timeout_ms: int) -> None:
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute(f"PRAGMA busy_timeout = {max(1, int(busy_timeout_ms))}")
+
+
+def apply_migrations(
+    connection: sqlite3.Connection,
+    *,
+    legacy_project_id: str | None = None,
+) -> None:
+    owns_transaction = not connection.in_transaction
+    savepoint = "control_plane_schema_migrations"
+    savepoint_started = False
+    try:
+        if owns_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        else:
+            connection.execute(f"SAVEPOINT {savepoint}")
+            savepoint_started = True
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        for version, migration in MIGRATIONS:
+            applied = connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = ?", (version,)
+            ).fetchone()
+            if applied is not None:
+                continue
+            for statement in _migration_statements(migration):
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (version, utc_now().isoformat()),
+            )
+        _sync_legacy_projects(connection, project_id=legacy_project_id)
+        if owns_transaction:
+            connection.commit()
+        else:
+            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+    except BaseException:
+        if owns_transaction:
+            if connection.in_transaction:
+                connection.rollback()
+        elif savepoint_started:
+            connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise
+
+
+def _migration_statements(script: str) -> tuple[str, ...]:
+    statements: list[str] = []
+    pending: list[str] = []
+    for character in script:
+        pending.append(character)
+        candidate = "".join(pending).strip()
+        if character == ";" and candidate and sqlite3.complete_statement(candidate):
+            statements.append(candidate)
+            pending.clear()
+    if "".join(pending).strip():
+        raise ValueError("migration contains an incomplete SQL statement")
+    return tuple(statements)
+
+
+def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
+def _sync_legacy_projects(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str | None = None,
+) -> None:
+    """Backfill each legacy Project into a distinct unresolved repository graph."""
+
+    if not _table_exists(connection, "entities"):
+        return
+    if project_id is None:
+        rows = connection.execute(
+            "SELECT entity_id, payload FROM entities WHERE kind = 'project' ORDER BY entity_id"
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT entity_id, payload FROM entities WHERE kind = 'project' AND entity_id = ?",
+            (project_id,),
+        ).fetchall()
+    now = utc_now()
+    for project_id, raw_payload in rows:
+        payload = json.loads(raw_payload)
+        suffix = hashlib.sha256(str(project_id).encode("utf-8")).hexdigest()[:16]
+        repository_id = f"legacy_repo_{suffix}"
+        binding_id = f"legacy_binding_{suffix}"
+        name = str(payload.get("name") or project_id)
+        repository = Repository(
+            name=name,
+            locator=_legacy_remote_hint(payload.get("repo_url")),
+            repository_id=repository_id,
+            default_branch=str(payload.get("default_branch") or "main"),
+            created_at=now,
+        )
+        project = Project(
+            repository_id=repository_id,
+            name=name,
+            relative_root=".",
+            project_id=str(project_id),
+        )
+        unresolved = {
+            "binding_id": binding_id,
+            "workspace_id": None,
+            "project_id": project_id,
+            "repository_id": repository_id,
+            "absolute_path": None,
+            "status": "unresolved",
+            "revision": 0,
+        }
+        connection.execute(
+            "INSERT OR IGNORE INTO repositories (entity_id, revision, payload_json) VALUES (?, 0, ?)",
+            (repository_id, json.dumps(repository.to_dict(), sort_keys=True)),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO projects (entity_id, revision, repository_id, payload_json) VALUES (?, 0, ?, ?)",
+            (project_id, repository_id, json.dumps(project.to_dict(), sort_keys=True)),
+        )
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO legacy_project_bindings
+                (entity_id, revision, project_id, repository_id, status, payload_json)
+            VALUES (?, 0, ?, ?, 'unresolved', ?)
+            """,
+            (binding_id, project_id, repository_id, json.dumps(unresolved, sort_keys=True)),
+        )
+
+
+def _legacy_remote_hint(value: object) -> str:
+    raw = str(value or "").strip()
+    is_windows_path = len(raw) >= 3 and raw[1] == ":" and raw[2] in {"/", "\\"}
+    if (
+        not raw
+        or raw.startswith(("/", "file://", "~/", "\\\\"))
+        or is_windows_path
+    ):
+        return "legacy:unresolved"
+    return raw
+
+
+__all__ = ["CURRENT_SCHEMA_VERSION", "apply_migrations", "configure_connection"]
