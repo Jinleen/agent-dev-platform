@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
+import math
 
 
 def utc_now() -> datetime:
@@ -206,6 +207,7 @@ class WorkItemStatus(StrEnum):
     LEASED = "leased"
     RUNNING = "running"
     AWAITING_VERIFICATION = "awaiting_verification"
+    AWAITING_APPROVAL = "awaiting_approval"
     READY_FOR_INTEGRATION = "ready_for_integration"
     INTEGRATING = "integrating"
     VERIFIED = "verified"
@@ -249,6 +251,14 @@ class HandoffStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class IntegrationStatus(StrEnum):
+    APPLIED = "applied"
+    REJECTED = "rejected"
+    CONFLICT = "conflict"
+    AWAITING_APPROVAL = "awaiting_approval"
+    COMMITTED = "committed"
+
+
 class ApprovalGrantStatus(StrEnum):
     ACTIVE = "active"
     CONSUMED = "consumed"
@@ -267,7 +277,7 @@ _RUN_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
     RunStatus.PLANNING: {RunStatus.READY, RunStatus.FAILED, RunStatus.CANCEL_REQUESTED},
     RunStatus.READY: {RunStatus.RUNNING, RunStatus.AWAITING_APPROVAL, RunStatus.CANCEL_REQUESTED},
     RunStatus.RUNNING: {RunStatus.PAUSED, RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCEL_REQUESTED},
-    RunStatus.AWAITING_APPROVAL: {RunStatus.READY, RunStatus.RUNNING, RunStatus.CANCELED},
+    RunStatus.AWAITING_APPROVAL: {RunStatus.READY, RunStatus.RUNNING, RunStatus.CANCEL_REQUESTED, RunStatus.CANCELED},
     RunStatus.PAUSED: {RunStatus.READY, RunStatus.RUNNING, RunStatus.FAILED, RunStatus.CANCEL_REQUESTED},
     RunStatus.CANCEL_REQUESTED: {RunStatus.CANCELED},
     RunStatus.SUCCEEDED: set(),
@@ -279,12 +289,13 @@ _WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, set[WorkItemStatus]] = {
     WorkItemStatus.PENDING: {WorkItemStatus.READY, WorkItemStatus.BLOCKED, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.READY: {WorkItemStatus.LEASED, WorkItemStatus.BLOCKED, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.BLOCKED: {WorkItemStatus.READY, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
-    WorkItemStatus.LEASED: {WorkItemStatus.RUNNING, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
+    WorkItemStatus.LEASED: {WorkItemStatus.RUNNING, WorkItemStatus.RETRYABLE, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.RUNNING: {WorkItemStatus.AWAITING_VERIFICATION, WorkItemStatus.RETRYABLE, WorkItemStatus.FAILED, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
-    WorkItemStatus.AWAITING_VERIFICATION: {WorkItemStatus.READY_FOR_INTEGRATION, WorkItemStatus.RETRYABLE, WorkItemStatus.FAILED, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
+    WorkItemStatus.AWAITING_VERIFICATION: {WorkItemStatus.READY_FOR_INTEGRATION, WorkItemStatus.AWAITING_APPROVAL, WorkItemStatus.RETRYABLE, WorkItemStatus.FAILED, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.READY_FOR_INTEGRATION: {WorkItemStatus.INTEGRATING, WorkItemStatus.RETRYABLE, WorkItemStatus.FAILED, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.INTEGRATING: {WorkItemStatus.VERIFIED, WorkItemStatus.RETRYABLE, WorkItemStatus.FAILED, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.VERIFIED: {WorkItemStatus.SUCCEEDED, WorkItemStatus.RETRYABLE, WorkItemStatus.FAILED},
+    WorkItemStatus.AWAITING_APPROVAL: {WorkItemStatus.SUCCEEDED, WorkItemStatus.RETRYABLE, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.SUCCEEDED: set(),
     WorkItemStatus.RETRYABLE: {WorkItemStatus.READY, WorkItemStatus.CANCEL_REQUESTED, WorkItemStatus.CANCELED},
     WorkItemStatus.FAILED: set(),
@@ -293,7 +304,7 @@ _WORK_ITEM_TRANSITIONS: dict[WorkItemStatus, set[WorkItemStatus]] = {
 }
 
 _ATTEMPT_TRANSITIONS: dict[AttemptStatus, set[AttemptStatus]] = {
-    AttemptStatus.PENDING: {AttemptStatus.RUNNING, AttemptStatus.CANCEL_REQUESTED, AttemptStatus.CANCELED},
+    AttemptStatus.PENDING: {AttemptStatus.RUNNING, AttemptStatus.FAILED, AttemptStatus.TIMED_OUT, AttemptStatus.CANCEL_REQUESTED, AttemptStatus.CANCELED},
     AttemptStatus.RUNNING: {AttemptStatus.OUTPUT_ACCEPTED, AttemptStatus.FAILED, AttemptStatus.TIMED_OUT, AttemptStatus.CANCEL_REQUESTED, AttemptStatus.CANCELED},
     AttemptStatus.OUTPUT_ACCEPTED: set(),
     AttemptStatus.FAILED: set(),
@@ -321,6 +332,7 @@ class Workspace(Snapshot):
     repositories: tuple[Repository, ...] = ()
     projects: tuple[Project, ...] = ()
     bindings: tuple[ProjectBinding, ...] = ()
+    knowledge_root: str | None = None
     revision: int = 0
     created_at: datetime = field(default_factory=utc_now)
 
@@ -403,6 +415,7 @@ class Project(Snapshot):
     relative_root: str
     project_id: str = field(default_factory=lambda: new_id("project"))
     revision: int = 0
+    knowledge_root: str | None = None
 
     def __post_init__(self) -> None:
         _required(self.repository_id, "repository_id")
@@ -451,6 +464,7 @@ class Checkout(Snapshot):
     absolute_path: str
     base_sha: str
     project_id: str | None = None
+    work_item_id: str | None = None
     checkout_id: str = field(default_factory=lambda: new_id("checkout"))
     status: CheckoutStatus = CheckoutStatus.REQUESTED
     revision: int = 0
@@ -488,6 +502,8 @@ class Run(Snapshot):
     run_id: str = field(default_factory=lambda: new_id("run"))
     status: RunStatus = RunStatus.CREATED
     revision: int = 0
+    workflow_stages: tuple[str, ...] = ("plan", "work", "review", "verification", "compound")
+    completed_stages: tuple[str, ...] = ()
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 
@@ -497,6 +513,14 @@ class Run(Snapshot):
         _required(self.run_id, "run_id")
         if self.revision < 0:
             raise ValueError("revision must be non-negative")
+        stages = tuple(dict.fromkeys(self.workflow_stages))
+        if not stages or any(not isinstance(stage, str) or not stage.strip() for stage in stages):
+            raise ValueError("workflow_stages must be non-empty")
+        completed = tuple(dict.fromkeys(self.completed_stages))
+        if any(stage not in stages for stage in completed):
+            raise ValueError("completed workflow stage is not declared")
+        object.__setattr__(self, "workflow_stages", stages)
+        object.__setattr__(self, "completed_stages", completed)
         object.__setattr__(self, "created_at", _utc(self.created_at))
         object.__setattr__(self, "updated_at", _utc(self.updated_at))
 
@@ -512,6 +536,20 @@ class Run(Snapshot):
     def is_terminal(self) -> bool:
         return self.status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELED}
 
+    def complete_stage(self, stage: str) -> Run:
+        if stage not in self.workflow_stages:
+            raise ValueError(f"unknown workflow stage: {stage}")
+        if stage in self.completed_stages:
+            return self
+        expected = self.workflow_stages[len(self.completed_stages)]
+        if stage != expected:
+            raise ValueError(f"workflow stage {stage} is blocked by {expected}")
+        return replace(self, completed_stages=self.completed_stages + (stage,), revision=self.revision + 1, updated_at=utc_now())
+
+    @property
+    def completion_ready(self) -> bool:
+        return self.completed_stages == self.workflow_stages
+
 
 @dataclass(frozen=True)
 class WorkItem(Snapshot):
@@ -522,6 +560,7 @@ class WorkItem(Snapshot):
     revision: int = 0
     run_id: str | None = None
     dependencies: tuple[str, ...] = ()
+    work_type: str = "implementation"
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 
@@ -532,6 +571,8 @@ class WorkItem(Snapshot):
         object.__setattr__(self, "dependencies", tuple(self.dependencies))
         if any(not isinstance(dep, str) or not dep for dep in self.dependencies):
             raise ValueError("dependencies must contain non-empty ids")
+        if not isinstance(self.work_type, str) or not self.work_type.strip():
+            raise ValueError("work_type must be a non-empty string")
         if self.revision < 0:
             raise ValueError("revision must be non-negative")
         object.__setattr__(self, "created_at", _utc(self.created_at))
@@ -561,6 +602,22 @@ class IntegrationResult(Snapshot):
     tree_hash: str
     base_sha: str | None = None
     source_contract_id: str | None = None
+    checkout_id: str | None = None
+    source_attempt_id: str | None = None
+    changed_paths: tuple[str, ...] = ()
+    status: IntegrationStatus = IntegrationStatus.APPLIED
+    reason_code: str | None = None
+    verification_evidence_digest: str | None = None
+    commit_sha: str | None = None
+    commit_message: str | None = None
+    # A commit authorization is bound before Git is mutated.  Keeping the
+    # complete request snapshot here lets crash reconciliation select one
+    # exact grant instead of guessing from repository/tree digests.
+    approval_grant_id: str | None = None
+    approval_principal: str | None = None
+    approval_resource: str | None = None
+    approval_parameters: Mapping[str, Any] | None = None
+    approval_scope: tuple[str, ...] = ()
     revision: int = 0
 
     def __post_init__(self) -> None:
@@ -568,10 +625,143 @@ class IntegrationResult(Snapshot):
             _required(value, name)
         if self.revision < 0:
             raise ValueError("revision must be non-negative")
+        object.__setattr__(self, "changed_paths", tuple(self.changed_paths))
+        object.__setattr__(self, "status", IntegrationStatus(self.status))
+        if self.approval_grant_id is None:
+            if any(value is not None for value in (self.approval_principal, self.approval_resource, self.approval_parameters)) or self.approval_scope:
+                raise ValueError("approval binding is incomplete")
+        else:
+            for name, value in (("approval_principal", self.approval_principal), ("approval_resource", self.approval_resource), ("approval_parameters", self.approval_parameters)):
+                _required(value, name)
+            if not self.approval_scope:
+                raise ValueError("approval_scope is required with approval binding")
+            object.__setattr__(self, "approval_parameters", _freeze(self.approval_parameters))
+            object.__setattr__(self, "approval_scope", tuple(self.approval_scope))
 
     @property
     def dependency_id(self) -> str:
         return self.source_contract_id or self.integration_result_id
+
+
+@dataclass(frozen=True)
+class ExperimentMetric(Snapshot):
+    project_id: str
+    repository_id: str
+    integrated_sha: str
+    metrics: Mapping[str, float]
+    artifact_ids: tuple[str, ...] = ()
+    provenance: "ExperimentProvenance | None" = None
+
+    def __post_init__(self) -> None:
+        _required(self.project_id, "project_id")
+        _required(self.repository_id, "repository_id")
+        _required(self.integrated_sha, "integrated_sha")
+        if not self.metrics:
+            raise ValueError("metrics must not be empty")
+        for name, value in self.metrics.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("metric names must be non-empty strings")
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
+                raise ValueError("metric values must be finite numbers")
+        object.__setattr__(self, "metrics", _freeze(self.metrics))
+        object.__setattr__(self, "artifact_ids", tuple(self.artifact_ids))
+        if self.provenance is not None and not isinstance(self.provenance, ExperimentProvenance):
+            raise ValueError("provenance must be ExperimentProvenance")
+
+
+@dataclass(frozen=True)
+class ExperimentProvenance(Snapshot):
+    build_command: str
+    toolchain: str
+    dependency_lock_digest: str
+    runtime_version: str
+    os: str
+    kernel: str
+    cpu: str
+    gpu: str
+    benchmark_parameters: Mapping[str, Any]
+    warmup_iterations: int
+    repetitions: int
+    raw_measurement_artifact_id: str
+    normalized_report_artifact_id: str
+    provenance_digest: str = ""
+
+    def __post_init__(self) -> None:
+        values = (self.build_command, self.toolchain, self.dependency_lock_digest, self.runtime_version, self.os, self.kernel, self.cpu, self.gpu, self.raw_measurement_artifact_id, self.normalized_report_artifact_id)
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError("experiment provenance string fields are required")
+        if self.warmup_iterations < 0 or self.repetitions <= 0:
+            raise ValueError("experiment warmup/repetitions are invalid")
+        if not isinstance(self.benchmark_parameters, Mapping) or not self.benchmark_parameters:
+            raise ValueError("benchmark_parameters are required")
+        object.__setattr__(self, "benchmark_parameters", _freeze(self.benchmark_parameters))
+        if not self.provenance_digest:
+            import hashlib, json
+            digest = hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            object.__setattr__(self, "provenance_digest", digest)
+
+
+@dataclass(frozen=True)
+class CrossProjectExperiment(Snapshot):
+    name: str
+    environment: Mapping[str, str]
+    projects: tuple[ExperimentMetric, ...]
+    experiment_id: str = field(default_factory=lambda: new_id("experiment"))
+    revision: int = 0
+    created_at: datetime = field(default_factory=utc_now)
+
+    def __post_init__(self) -> None:
+        _required(self.name, "name")
+        if len(self.projects) < 2:
+            raise ValueError("experiment requires at least two projects")
+        projects = tuple(self.projects)
+        if len({item.project_id for item in projects}) != len(projects):
+            raise ValueError("experiment project ids must be unique")
+        metric_names = {tuple(sorted(item.metrics)) for item in projects}
+        if len(metric_names) != 1:
+            raise ValueError("experiment projects must expose the same metric names")
+        provenances = {item.provenance.provenance_digest for item in projects if item.provenance is not None}
+        if any(item.provenance is None for item in projects):
+            raise ValueError("every experiment metric requires complete provenance")
+        if len(provenances) != 1:
+            raise ValueError("experiment metrics must use the same provenance contract")
+        if any(not isinstance(key, str) or not isinstance(value, str) or not key.strip() or not value.strip() for key, value in self.environment.items()):
+            raise ValueError("experiment environment must contain non-empty strings")
+        object.__setattr__(self, "projects", projects)
+        object.__setattr__(self, "environment", _freeze(self.environment))
+        object.__setattr__(self, "created_at", _utc(self.created_at))
+
+    @property
+    def metric_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self.projects[0].metrics))
+
+
+@dataclass(frozen=True)
+class LearningProposal(Snapshot):
+    title: str
+    content: str
+    owner_scope: str
+    owner_id: str
+    source_ids: tuple[str, ...]
+    target_path: str | None = None
+    proposal_id: str = field(default_factory=lambda: new_id("learning"))
+    approved_work_item_id: str | None = None
+    materialized: bool = False
+    revision: int = 0
+    created_at: datetime = field(default_factory=utc_now)
+
+    def __post_init__(self) -> None:
+        for name, value in (("title", self.title), ("content", self.content), ("owner_scope", self.owner_scope), ("owner_id", self.owner_id)):
+            _required(value, name)
+        if self.owner_scope not in {"workspace", "project"}:
+            raise ValueError("owner_scope must be workspace or project")
+        if not self.source_ids:
+            raise ValueError("learning proposal requires source ids")
+        object.__setattr__(self, "source_ids", tuple(self.source_ids))
+        if self.target_path is not None:
+            normalized = _normalize_relative(self.target_path, field_name="target_path", allow_root=False)
+            object.__setattr__(self, "target_path", normalized)
+        object.__setattr__(self, "created_at", _utc(self.created_at))
 
 
 IntegrationResultBaseSource = IntegrationResult
@@ -709,6 +899,7 @@ class InstructionManifest(Snapshot):
     manifest_id: str = field(default_factory=lambda: new_id("manifest"))
     revision: str = "1"
     manifest_hash: str = ""
+    source_hashes: Mapping[str, str] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
 
     def __post_init__(self) -> None:
@@ -720,6 +911,18 @@ class InstructionManifest(Snapshot):
         if not entries or any(not isinstance(entry, str) or not entry.strip() for entry in entries):
             raise ValueError("manifest entries must be non-empty")
         object.__setattr__(self, "entries", entries)
+        source_hashes = dict(self.source_hashes)
+        if any(
+            not isinstance(path, str)
+            or not path.strip()
+            or not isinstance(digest, str)
+            or not digest.strip()
+            for path, digest in source_hashes.items()
+        ):
+            raise ValueError("instruction source hashes must map non-empty paths to non-empty hashes")
+        if any(path not in entries for path in source_hashes):
+            raise ValueError("instruction source hashes must reference manifest entries")
+        object.__setattr__(self, "source_hashes", _freeze(source_hashes))
         object.__setattr__(self, "created_at", _utc(self.created_at))
 
 
@@ -731,6 +934,8 @@ class Artifact(Snapshot):
     artifact_id: str = field(default_factory=lambda: new_id("artifact"))
     size_bytes: int | None = None
     media_type: str | None = None
+    producer_attempt_id: str | None = None
+    base_sha: str | None = None
     immutable: bool = True
     metadata: Mapping[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=utc_now)
@@ -765,6 +970,11 @@ class ContextBundle(Snapshot):
     input_artifacts: tuple[Artifact, ...] = ()
     bundle_id: str = field(default_factory=lambda: new_id("bundle"))
     revision: int = 1
+    capsule_project_id: str | None = None
+    capsule_revision: str | None = None
+    capsule_digest: str | None = None
+    task_contract_id: str | None = None
+    task_contract_revision: int | None = None
     created_at: datetime = field(default_factory=utc_now)
 
     def __post_init__(self) -> None:
@@ -772,6 +982,15 @@ class ContextBundle(Snapshot):
         object.__setattr__(self, "input_artifacts", tuple(self.input_artifacts))
         if self.revision <= 0:
             raise ValueError("revision must be positive")
+        capsule_values = (self.capsule_project_id, self.capsule_revision, self.capsule_digest)
+        if any(value is not None for value in capsule_values) and not all(value for value in capsule_values):
+            raise ValueError("context bundle capsule reference must be complete")
+        if self.task_contract_id is None and self.task_contract_revision is not None:
+            raise ValueError("context bundle task contract reference must be complete")
+        if self.task_contract_id is not None:
+            _required(self.task_contract_id, "task_contract_id")
+            if self.task_contract_revision is None or self.task_contract_revision <= 0:
+                raise ValueError("context bundle task contract revision must be positive")
         object.__setattr__(self, "created_at", _utc(self.created_at))
 
     def validate(self) -> None:
@@ -783,6 +1002,27 @@ class ContextBundle(Snapshot):
             raise ValueError("context bundle requires instruction_manifest")
         if any(not artifact.hash for artifact in self.input_artifacts):
             raise ValueError("input artifacts require hash")
+
+
+@dataclass(frozen=True)
+class ProjectCapsuleSnapshot(Snapshot):
+    """Durable source-aware Project Capsule projection."""
+
+    project_id: str
+    repository_id: str
+    revision: str
+    digest: str
+    payload: Mapping[str, Any]
+    capsule_id: str = field(default_factory=lambda: new_id("capsule"))
+    created_at: datetime = field(default_factory=utc_now)
+
+    def __post_init__(self) -> None:
+        for name, value in (("project_id", self.project_id), ("repository_id", self.repository_id), ("revision", self.revision), ("digest", self.digest), ("capsule_id", self.capsule_id)):
+            _required(value, name)
+        if not isinstance(self.payload, Mapping) or not self.payload:
+            raise ValueError("project capsule payload is required")
+        object.__setattr__(self, "payload", _freeze(self.payload))
+        object.__setattr__(self, "created_at", _utc(self.created_at))
 
 
 @dataclass(frozen=True)
@@ -827,6 +1067,70 @@ class Attempt(Snapshot):
     @property
     def output_accepted(self) -> bool:
         return self.status == AttemptStatus.OUTPUT_ACCEPTED
+
+
+@dataclass(frozen=True)
+class ProviderExecutionIdentity(Snapshot):
+    """Durable opaque identity for one provider execution.
+
+    Provider-specific handles stay outside the domain state machine, but the
+    coordinator must retain enough identity to make a restart decision without
+    relying on the previous Python process' memory.  ``metadata`` is opaque and
+    may contain provider-owned values; the explicit fields cover the process
+    and Codex thread/turn identity needed for safe reconciliation.
+    """
+
+    attempt_id: str
+    provider_name: str
+    opaque_id: str
+    daemon_epoch: str
+    fencing_token: int
+    pid: int | None = None
+    pid_start_time: str | None = None
+    thread_id: str | None = None
+    turn_id: str | None = None
+    provider_state: str = "running"
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    execution_identity_id: str = field(default_factory=lambda: new_id("execution"))
+    revision: int = 0
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("attempt_id", self.attempt_id),
+            ("provider_name", self.provider_name),
+            ("opaque_id", self.opaque_id),
+            ("daemon_epoch", self.daemon_epoch),
+            ("execution_identity_id", self.execution_identity_id),
+            ("provider_state", self.provider_state),
+        ):
+            _required(value, name)
+        if self.fencing_token <= 0:
+            raise ValueError("fencing_token must be positive")
+        if self.pid is not None and self.pid <= 0:
+            raise ValueError("pid must be positive when provided")
+        if self.revision < 0:
+            raise ValueError("revision must be non-negative")
+        object.__setattr__(self, "metadata", _freeze(self.metadata))
+        object.__setattr__(self, "created_at", _utc(self.created_at))
+        object.__setattr__(self, "updated_at", _utc(self.updated_at))
+
+    def update_state(self, state: str, *, daemon_epoch: str | None = None,
+                     fencing_token: int | None = None,
+                     at: datetime | None = None) -> "ProviderExecutionIdentity":
+        _required(state, "provider_state")
+        token = self.fencing_token if fencing_token is None else fencing_token
+        if token <= 0:
+            raise ValueError("fencing_token must be positive")
+        return replace(
+            self,
+            provider_state=state,
+            daemon_epoch=self.daemon_epoch if daemon_epoch is None else daemon_epoch,
+            fencing_token=token,
+            revision=self.revision + 1,
+            updated_at=_utc(at or utc_now()),
+        )
 
 
 @dataclass(frozen=True)
@@ -1147,17 +1451,24 @@ __all__ = [
     "Artifact",
     "Attempt",
     "AttemptStatus",
+    "ProviderExecutionIdentity",
     "Checkout",
     "CheckoutStatus",
     "ContextBundle",
     "ContextSource",
+    "ProjectCapsuleSnapshot",
     "Decision",
     "Event",
     "Handoff",
     "HandoffStatus",
+    "IntegrationStatus",
     "InstructionManifest",
     "IntegrationResult",
     "IntegrationResultBaseSource",
+    "ExperimentMetric",
+    "CrossProjectExperiment",
+    "ExperimentProvenance",
+    "LearningProposal",
     "Lease",
     "LeaseStatus",
     "Project",

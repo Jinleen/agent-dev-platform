@@ -9,6 +9,18 @@ from .discovery import (
     WorkspaceDiscovery,
 )
 from .registry import WorkspaceRegistry
+from .artifacts import ArtifactIntegrityError, ArtifactStore
+from .git import (
+    BaselineBlocked,
+    CheckoutCleanupBlocked,
+    CheckoutManager,
+    GitAdapterError,
+    GitOperationTimeout,
+    GitRepositoryInspector,
+    PathSafetyError,
+    RepositoryState,
+)
+from .locks import FileLockTimeout, bounded_flock
 
 __all__ = [
     "ContextCompiler",
@@ -20,4 +32,16 @@ __all__ = [
     "ProjectCapsule",
     "WorkspaceDiscovery",
     "WorkspaceRegistry",
+    "ArtifactIntegrityError",
+    "ArtifactStore",
+    "BaselineBlocked",
+    "CheckoutCleanupBlocked",
+    "CheckoutManager",
+    "GitAdapterError",
+    "GitOperationTimeout",
+    "GitRepositoryInspector",
+    "PathSafetyError",
+    "RepositoryState",
+    "FileLockTimeout",
+    "bounded_flock",
 ]

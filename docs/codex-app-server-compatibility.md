@@ -8,6 +8,7 @@
 - 运行环境：Linux x86_64
 - Codex 版本：`codex-cli 0.147.0`
 - Capability report 版本：`1`
+- 能力诊断快照：默认原子写入 `~/.agent-dev-platform/codex-capabilities.json`，文件权限 `0600`；快照仅用于跨 daemon 重启诊断，不替代每次启动的实时预检。
 - 协议 schema：`v2`
 - Schema SHA-256：`7714a34f0d9731927c2feee8cbf608b17b573f36ec51a0140928f4c7114c31ce`
 - 结论：`supported`
@@ -48,6 +49,8 @@ PYTHONPATH=src python3 -m agent_dev_platform.execution.providers.codex_capabilit
 3. 对 v2 monolithic schema 与对应的 method schema 做作用域检查，而不是仅搜索同名字符串。
 4. 通过 stdio 完成一次无模型 initialize，并在已知 PID 上有界终止子进程。
 5. 只输出版本、schema 摘要、布尔能力和诊断；不输出临时路径、用户目录、token、环境 secret 或 Project 内容。
+
+协议边界：Provider 以字节缓冲消费 JSONL，默认拒绝超过 1 MiB 的单行或超过 2 MiB 的未完成缓冲；可通过 `AGENT_DEV_CODEX_MAX_LINE_BYTES` 与 `AGENT_DEV_CODEX_MAX_BUFFER_BYTES` 调整，但总缓冲不能小于单行上限。
 
 退出码约定：
 

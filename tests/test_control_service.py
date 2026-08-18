@@ -1,12 +1,82 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from agent_dev_platform.control_service import ControlService
+from agent_dev_platform.control_service import CommandError, ControlService
+from agent_dev_platform.control_plane.migrations import CURRENT_SCHEMA_VERSION
+from agent_dev_platform.control_plane.models import Project as ControlPlaneProject
+from agent_dev_platform.control_plane.models import (
+    Artifact, Checkout, IntegrationResult, IntegrationStatus, Repository, Run,
+    RunStatus, TaskContract, WorkItem, WorkItemStatus, Workspace,
+)
+from agent_dev_platform.control_plane.models import ContextBundle, ContextSource, InstructionManifest, TrustLevel
+from agent_dev_platform.execution.providers.fake import FakeWorkerProvider
 from agent_dev_platform.models import Project
+from agent_dev_platform.workspace.context import ContextCompiler, ProjectCapsule
 
 
 class ControlServiceTests(unittest.TestCase):
+    def test_worker_start_materializes_committed_dependency_integration_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            store = service.control_plane_store
+            store.save(Workspace(name="ws", workspace_id="ws-dependency"))
+            store.save(Repository(name="repo", locator="git@example.com:team/repo.git", repository_id="repo-dependency", base_sha="root", fingerprint="fingerprint"))
+            store.save(ControlPlaneProject(repository_id="repo-dependency", name="project", relative_root=".", project_id="project-dependency"))
+            store.save(Run(workspace_id="ws-dependency", title="dependency run", run_id="run-dependency", status=RunStatus.RUNNING))
+            store.save(TaskContract(
+                repository_id="repo-dependency", project_id="project-dependency", contract_id="contract-downstream",
+                base_source="integration:contract-upstream", dependencies=("contract-upstream",),
+                allowed_write_scopes=("src",), acceptance_criteria=("pass",), output_contract={"format": "patch"},
+            ))
+            store.save(WorkItem(
+                title="downstream", task_contract_id="contract-downstream", run_id="run-dependency",
+                work_item_id="work-downstream", status=WorkItemStatus.READY,
+            ))
+            store.save(IntegrationResult(
+                integration_result_id="integration-upstream", source_contract_id="contract-upstream",
+                repository_id="repo-dependency", tree_hash="tree-upstream", commit_sha="sha-upstream",
+                status=IntegrationStatus.COMMITTED,
+            ))
+            context = ContextCompiler(store).compile(
+                project_id="project-dependency", global_policies=({},),
+                workspace_contract={}, repository_constraints={"allowed_write_scopes": ("src",)},
+                capsule=ProjectCapsule(
+                    project_id="project-dependency", repository_id="repo-dependency",
+                    relative_root=".", repository_path=".", source_documents=(),
+                ),
+                task_contract=store.get(TaskContract, "contract-downstream"),
+            )
+            observed: dict[str, str] = {}
+
+            class CheckoutStub:
+                def create(self, repository, **kwargs):
+                    observed["checkout_base"] = str(kwargs["confirmed_base_sha"])
+                    return store.save(Checkout(
+                        repository_id=repository.repository_id, absolute_path=str(Path(tmp) / "checkout-dependency"),
+                        base_sha=str(kwargs["confirmed_base_sha"]), project_id=kwargs["project_id"], work_item_id=kwargs["work_item_id"],
+                    ))
+
+            class Provider(FakeWorkerProvider):
+                def start(self, request):
+                    observed["provider_base"] = request.base_sha
+                    return super().start(request)
+
+            service.checkout_manager = CheckoutStub()
+            provider = Provider(scenarios={})
+            service.provider_resolver = lambda name: provider
+            result = service.execute_command({
+                "action": "worker_start", "command_id": "start-dependent", "run_id": "run-dependency",
+                "work_item_id": "work-downstream", "source_path": tmp,
+                "context_bundle_id": context.bundle_id, "context_bundle_revision": context.revision,
+            })
+            self.assertEqual(observed, {"checkout_base": "sha-upstream", "provider_base": "sha-upstream"})
+            self.assertEqual(result["provider"]["metadata"]["base_sha"], "sha-upstream")
+            persisted_lease = store.active_lease("work-downstream")
+            self.assertEqual(persisted_lease.context_bundle.input_artifacts[-1].hash, "sha-upstream")
     def test_creates_task_job_and_accepts_callback(self) -> None:
         service = ControlService.in_memory("scripts/remote")
         service.register_project(
@@ -49,7 +119,339 @@ class ControlServiceTests(unittest.TestCase):
 
             self.assertIsNotNone(service.control_plane_store)
             self.assertEqual(service.control_plane_store.db_path, db_path)
-            self.assertEqual(service.control_plane_store.schema_diagnostics()["schema_version"], 1)
+            self.assertEqual(service.control_plane_store.schema_diagnostics()["schema_version"], CURRENT_SCHEMA_VERSION)
+
+    def test_command_id_is_replayed_without_repeating_the_domain_operation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            payload = {"action": "health", "command_id": "cmd-health-1"}
+            first = service.execute_command(payload)
+            second = service.execute_command(payload)
+            self.assertEqual(first, second)
+            with self.assertRaises(Exception):
+                service.execute_command({"action": "events", "command_id": "cmd-health-1"})
+
+    def test_mutating_run_command_requires_revision_and_replays_exactly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            service.control_plane_store.save(__import__("agent_dev_platform.control_plane.models", fromlist=["Workspace"]).Workspace(name="ws", workspace_id="ws_1"))
+            created = service.execute_command({
+                "action": "run_create", "command_id": "create-1", "workspace_id": "ws_1", "title": "demo",
+                "contracts": [], "items": [],
+            })
+            self.assertEqual(created["status"], "ready")
+            started = service.execute_command({"action": "run_start", "command_id": "start-0", "run_id": created["run_id"], "revision": created["revision"]})
+            paused_payload = {"action": "run_pause", "command_id": "pause-1", "run_id": created["run_id"], "revision": started["revision"]}
+            paused = service.execute_command(paused_payload)
+            self.assertEqual(paused["revision"], started["revision"] + 1)
+            self.assertEqual(service.execute_command(paused_payload), paused)
+            with self.assertRaises(Exception) as stale:
+                service.execute_command({**paused_payload, "command_id": "pause-2", "revision": 999})
+            self.assertIn("revision", str(stale.exception))
+            with self.assertRaises(Exception) as invalid_state:
+                service.execute_command({"action": "run_start", "command_id": "start-1", "run_id": created["run_id"], "revision": paused["revision"]})
+            self.assertIn("status", str(invalid_state.exception))
+
+    def test_read_commands_are_not_cached_by_command_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            service.control_plane_store.save(__import__("agent_dev_platform.control_plane.models", fromlist=["Workspace"]).Workspace(name="ws", workspace_id="ws_1"))
+            created = service.execute_command({"action": "run_create", "command_id": "create-read-1", "workspace_id": "ws_1", "title": "demo", "contracts": [], "items": []})
+            first = service.execute_command({"action": "run_items", "run_id": created["run_id"], "command_id": "read-1"})
+            service.execute_command({"action": "run_start", "command_id": "start-read-1", "run_id": created["run_id"], "revision": created["revision"]})
+            service.control_plane_store.save(__import__("agent_dev_platform.control_plane.models", fromlist=["WorkItem"]).WorkItem(title="new", task_contract_id="contract-read", run_id=created["run_id"], work_item_id="work-read"))
+            second = service.execute_command({"action": "run_items", "run_id": created["run_id"], "command_id": "read-1"})
+            self.assertEqual(first["items"], [])
+            self.assertEqual([item["work_item_id"] for item in second["items"]], ["work-read"])
+
+    def test_collection_queries_support_stable_opaque_cursors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            service.control_plane_store.save(__import__("agent_dev_platform.control_plane.models", fromlist=["Workspace"]).Workspace(name="ws", workspace_id="ws_1"))
+            created = service.execute_command({"action": "run_create", "command_id": "create-page", "workspace_id": "ws_1", "title": "demo", "contracts": [], "items": []})
+            for index in range(3):
+                service.control_plane_store.save(__import__("agent_dev_platform.control_plane.models", fromlist=["WorkItem"]).WorkItem(title=f"item-{index}", task_contract_id=f"contract-{index}", run_id=created["run_id"], work_item_id=f"work-{index}"))
+            first = service.execute_command({"action": "run_items", "run_id": created["run_id"], "page_size": 2})
+            self.assertEqual([item["work_item_id"] for item in first["items"]], ["work-0", "work-1"])
+            self.assertTrue(first["next_cursor"])
+            second = service.execute_command({"action": "run_items", "run_id": created["run_id"], "page_size": 2, "cursor": first["next_cursor"]})
+            self.assertEqual([item["work_item_id"] for item in second["items"]], ["work-2"])
+            with self.assertRaisesRegex(Exception, "invalid cursor"):
+                service.execute_command({"action": "artifacts", "page_size": 2, "cursor": first["next_cursor"]})
+
+    def test_capabilities_are_versioned_and_describe_cursor_contract(self) -> None:
+        service = ControlService.sqlite(":memory:", "scripts/remote")
+        self.addCleanup(service.close)
+        capabilities = service.execute_command({"action": "capabilities"})
+        self.assertEqual(capabilities["schema_version"], "control-plane-capabilities/v1")
+        self.assertTrue(capabilities["actions"]["run_items"]["supports_cursor"])
+        self.assertFalse(capabilities["actions"]["run_create"]["read_only"])
+        self.assertFalse(capabilities["actions"]["capsule_refresh"]["read_only"])
+        self.assertTrue(capabilities["actions"]["capsule_refresh"]["requires_command_id"])
+
+    def test_workspace_export_and_import_commands_are_available(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            source.mkdir()
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            service.control_plane_store.save(Workspace(name="ws", workspace_id="ws"))
+            exported = service.execute_command({"action": "workspace_export", "workspace_id": "ws"})
+            self.assertEqual(exported["package"]["workspace"]["workspace_id"], "ws")
+            imported = service.execute_command({"action": "workspace_import", "command_id": "import", "package": exported["package"]})
+            self.assertTrue(imported["rebind_required"])
+
+    def test_worker_start_without_daemon_worker_configuration_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            with self.assertRaisesRegex(Exception, "worker execution is not configured"):
+                service.execute_command({"action": "worker_start", "command_id": "worker", "run_id": "run", "work_item_id": "work", "source_path": tmp, "context_bundle": {}})
+
+    def test_worker_start_rejects_caller_forged_context_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            store = service.control_plane_store
+            store.save(Workspace(name="ws", workspace_id="ws-forged"))
+            store.save(Repository(name="repo", locator="git@example.com:team/repo.git", repository_id="repo-forged", base_sha="base"))
+            store.save(ControlPlaneProject(repository_id="repo-forged", name="project", relative_root=".", project_id="project-forged"))
+            created = service.execute_command({
+                "action": "run_create", "command_id": "create-forged-context", "workspace_id": "ws-forged",
+                "title": "forged context", "contracts": [{
+                    "repository_id": "repo-forged", "project_id": "project-forged", "contract_id": "contract-forged",
+                    "base_revision": "base", "dependencies": [], "allowed_write_scopes": ["src"],
+                    "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"},
+                }], "items": [{"title": "work", "task_contract_id": "contract-forged", "work_item_id": "work-forged"}],
+            })
+            service.execute_command({"action": "run_start", "command_id": "start-forged-context", "run_id": created["run_id"], "revision": created["revision"]})
+            service.checkout_manager = object()
+            service.provider_resolver = lambda _name: None
+            with self.assertRaisesRegex(CommandError, "context_bundle content is not accepted"):
+                service.execute_command({
+                    "action": "worker_start", "command_id": "forged-context", "run_id": created["run_id"],
+                    "work_item_id": "work-forged", "source_path": tmp,
+                    "context_bundle": {"sources": [{"source_id": "fake", "revision": "1", "hash": "fake", "trust": "trusted"}], "instruction_manifest": {"entries": ["AGENTS.md"], "manifest_hash": "fake"}},
+                })
+
+    def test_worker_start_claims_lease_and_starts_provider_after_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            store = service.control_plane_store
+            store.save(Workspace(name="ws", workspace_id="ws"))
+            store.save(Repository(name="repo", locator="git@example.com:team/repo.git", repository_id="repo", base_sha="base", fingerprint="fingerprint"))
+            store.save(ControlPlaneProject(repository_id="repo", name="project", relative_root=".", project_id="project"))
+            run = service.execute_command({
+                "action": "run_create", "command_id": "create-worker", "workspace_id": "ws", "title": "worker run",
+                "contracts": [{"repository_id": "repo", "project_id": "project", "contract_id": "contract", "base_revision": "base", "dependencies": [], "allowed_write_scopes": ["src"], "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"}}],
+                "items": [{"title": "implement", "task_contract_id": "contract", "work_item_id": "work"}],
+            })
+            run = service.execute_command({"action": "run_start", "command_id": "start-worker", "run_id": run["run_id"], "revision": run["revision"]})
+            context = ContextCompiler(store).compile(
+                project_id="project", global_policies=({},), workspace_contract={},
+                repository_constraints={"allowed_write_scopes": ("src",)},
+                capsule=ProjectCapsule(
+                    project_id="project", repository_id="repo", relative_root=".",
+                    repository_path=".", source_documents=(),
+                ),
+                task_contract=store.get(TaskContract, "contract"),
+            )
+
+            class CheckoutStub:
+                def create(self, repository, **kwargs):
+                    return store.save(Checkout(repository_id=repository.repository_id, absolute_path=str(Path(tmp) / "checkout"), base_sha="base", project_id=kwargs["project_id"], work_item_id=kwargs["work_item_id"]))
+
+            class TransactionAssertingProvider(FakeWorkerProvider):
+                def __init__(self):
+                    super().__init__(scenarios={})
+                    self.start_calls = 0
+
+                def start(self, request):
+                    self.start_calls += 1
+                    self.assertion_depth = int(getattr(store._transaction_state, "depth", 0))
+                    return super().start(request)
+
+            provider = TransactionAssertingProvider()
+            service.checkout_manager = CheckoutStub()
+            service.provider_resolver = lambda name: provider
+            start_payload = {"action": "worker_start", "command_id": "start-provider", "run_id": run["run_id"], "work_item_id": "work", "source_path": tmp, "context_bundle_id": context.bundle_id, "context_bundle_revision": context.revision}
+            result = service.execute_command(start_payload)
+            self.assertEqual(result["attempt"]["status"], "running")
+            self.assertEqual(result["lease"]["status"], "active")
+            self.assertEqual(result["provider"]["provider_name"], "fake")
+            self.assertEqual(provider.assertion_depth, 0)
+
+            # Simulate a daemon failure after the provider identity was saved
+            # but before the staged command result was finalized. The retry
+            # must recover the registered handle instead of starting it again.
+            with store.transaction():
+                store._connect().execute(
+                    "UPDATE idempotent_commands "
+                    "SET result_type = 'PendingJsonValue', result_json = ? "
+                    "WHERE command_id = ?",
+                    (
+                        json.dumps(
+                            {
+                                "action": "worker_start",
+                                "run_id": run["run_id"],
+                                "work_item_id": "work",
+                                "provider": "codex-app-server",
+                                "fencing_token": service.fencing_token,
+                            },
+                            sort_keys=True,
+                        ),
+                        "start-provider",
+                    ),
+                )
+            registered = service.coordinator._provider_handles.pop(result["attempt"]["attempt_id"])
+            with self.assertRaisesRegex(Exception, "provider reconciliation"):
+                service.execute_command(start_payload)
+            self.assertEqual(provider.start_calls, 1)
+            service.coordinator._provider_handles[result["attempt"]["attempt_id"]] = registered
+            recovered = service.execute_command(start_payload)
+            self.assertEqual(recovered, result)
+            self.assertEqual(service.execute_command(start_payload), result)
+            self.assertEqual(provider.start_calls, 1)
+
+    def test_worker_start_provider_failure_releases_command_for_safe_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            store = service.control_plane_store
+            store.save(Workspace(name="ws", workspace_id="ws-retry"))
+            store.save(Repository(name="repo", locator="git@example.com:team/repo.git", repository_id="repo-retry", base_sha="base"))
+            store.save(ControlPlaneProject(repository_id="repo-retry", name="project", relative_root=".", project_id="project-retry"))
+            created = service.execute_command({
+                "action": "run_create", "command_id": "create-provider-failure", "workspace_id": "ws-retry", "title": "provider failure",
+                "contracts": [{"repository_id": "repo-retry", "project_id": "project-retry", "contract_id": "contract-retry", "base_revision": "base", "dependencies": [], "allowed_write_scopes": ["src"], "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"}}],
+                "items": [{"title": "work", "task_contract_id": "contract-retry", "work_item_id": "work-retry"}],
+            })
+            service.execute_command({"action": "run_start", "command_id": "start-provider-failure", "run_id": created["run_id"], "revision": created["revision"]})
+            context = ContextCompiler(store).compile(
+                project_id="project-retry", global_policies=({},), workspace_contract={},
+                repository_constraints={"allowed_write_scopes": ("src",)},
+                capsule=ProjectCapsule(project_id="project-retry", repository_id="repo-retry", relative_root=".", repository_path=".", source_documents=()),
+                task_contract=store.get(TaskContract, "contract-retry"),
+            )
+
+            class CheckoutStub:
+                def create(self, repository, **kwargs):
+                    return store.save(Checkout(repository_id=repository.repository_id, absolute_path=str(Path(tmp) / "checkout-retry"), base_sha="base", project_id=kwargs["project_id"], work_item_id=kwargs["work_item_id"]))
+
+            class FailingProvider(FakeWorkerProvider):
+                def start(self, request):
+                    error = RuntimeError("provider rejected start")
+                    error.confirmed_failure = True
+                    raise error
+
+            service.checkout_manager = CheckoutStub()
+            service.provider_resolver = lambda _name: FailingProvider(scenarios={})
+            payload = {"action": "worker_start", "command_id": "retryable-start", "run_id": created["run_id"], "work_item_id": "work-retry", "source_path": tmp, "context_bundle_id": context.bundle_id, "context_bundle_revision": context.revision}
+            with self.assertRaisesRegex(Exception, "provider rejected start"):
+                service.execute_command(payload)
+            with self.assertRaisesRegex(Exception, "provider rejected start"):
+                service.execute_command(payload)
+
+    def test_dag_and_blockers_queries_handle_work_items(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            service.control_plane_store.save(Workspace(name="ws", workspace_id="ws_1"))
+            service.control_plane_store.save(Repository(
+                name="repo", locator="git@example.com:team/repo.git", repository_id="repo_1",
+            ))
+            service.control_plane_store.save(ControlPlaneProject(
+                repository_id="repo_1", name="project", relative_root=".", project_id="project_1",
+            ))
+            contract = TaskContract(
+                repository_id="repo_1", project_id="project_1", contract_id="contract_1",
+                base_revision="base", dependencies=(), allowed_write_scopes=("src",),
+                acceptance_criteria=("pass",), output_contract={"format": "patch"},
+            )
+            service.control_plane_store.save(contract)
+            run = service.execute_command({
+                "action": "run_create", "command_id": "create-dag", "workspace_id": "ws_1",
+                "title": "dag", "contracts": [], "items": [],
+            })
+            service.control_plane_store.save(WorkItem(
+                title="work", task_contract_id=contract.contract_id,
+                run_id=run["run_id"], work_item_id="work-dag",
+            ))
+            dag = service.execute_command({"action": "dag", "run_id": run["run_id"]})
+            blockers = service.execute_command({"action": "blockers", "run_id": run["run_id"]})
+            self.assertEqual(dag["dag"][0]["work_item_id"], "work-dag")
+            self.assertEqual(blockers["blockers"][0]["status"], "pending")
+
+    def test_run_create_rejects_client_owned_work_item_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            service.control_plane_store.save(Workspace(name="ws", workspace_id="ws_1"))
+            service.control_plane_store.save(Repository(
+                name="repo", locator="git@example.com:team/repo.git", repository_id="repo_1",
+            ))
+            service.control_plane_store.save(ControlPlaneProject(
+                repository_id="repo_1", name="project", relative_root=".", project_id="project_1",
+            ))
+            payload = {
+                "action": "run_create", "command_id": "create-forged-item",
+                "workspace_id": "ws_1", "title": "demo",
+                "contracts": [{
+                    "repository_id": "repo_1", "project_id": "project_1",
+                    "contract_id": "contract_1", "base_revision": "base",
+                    "dependencies": [], "allowed_write_scopes": ["src"],
+                    "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"},
+                }],
+                "items": [{
+                    "work_item_id": "work_1", "title": "work",
+                    "task_contract_id": "contract_1", "status": "succeeded", "revision": 9,
+                }],
+            }
+            with self.assertRaisesRegex(ValueError, "server-owned"):
+                service.execute_command(payload)
+
+    def test_run_create_rejects_client_owned_contract_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch")
+            service.control_plane_store.save(Workspace(name="ws", workspace_id="ws_1"))
+            service.control_plane_store.save(Repository(
+                name="repo", locator="git@example.com:team/repo.git", repository_id="repo_1",
+            ))
+            service.control_plane_store.save(ControlPlaneProject(
+                repository_id="repo_1", name="project", relative_root=".", project_id="project_1",
+            ))
+            payload = {
+                "action": "run_create", "command_id": "create-forged-contract",
+                "workspace_id": "ws_1", "title": "demo",
+                "contracts": [{
+                    "repository_id": "repo_1", "project_id": "project_1",
+                    "contract_id": "contract_1", "base_revision": "base", "revision": 99,
+                    "dependencies": [], "allowed_write_scopes": ["src"],
+                    "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"},
+                }],
+                "items": [{
+                    "work_item_id": "work_1", "title": "work", "task_contract_id": "contract_1",
+                }],
+            }
+            with self.assertRaisesRegex(ValueError, "server-owned"):
+                service.execute_command(payload)
 
 
 if __name__ == "__main__":

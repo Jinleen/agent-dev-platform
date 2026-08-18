@@ -51,5 +51,9 @@ Remote runners execute whitelisted commands against a specific Git commit. They 
 - `command_id` must be whitelisted.
 - `commit_sha` is required.
 - `timeout_seconds` must be positive and capped by the control plane.
+- The configured script directory and payload directory must be current-user-owned
+  directories with no group/world permissions. Whitelisted scripts and payloads
+  must be regular, non-symlink files; the payload path must remain inside the
+  configured payload directory after canonicalization.
 - Callback signing is required before production use.
 - Remote runners should report results through `POST /test-jobs/{job_id}/callback`.

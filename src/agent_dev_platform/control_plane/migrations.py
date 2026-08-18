@@ -124,6 +124,28 @@ CREATE TABLE IF NOT EXISTS handoffs (
     status TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS integration_results (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS integration_results_status_idx ON integration_results(status);
+CREATE INDEX IF NOT EXISTS integration_results_repository_idx ON integration_results(repository_id);
+CREATE TABLE IF NOT EXISTS experiments (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS learning_proposals (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    owner_scope TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS learning_proposals_owner_idx ON learning_proposals(owner_scope, owner_id);
 CREATE TABLE IF NOT EXISTS approval_requests (
     entity_id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL,
@@ -168,13 +190,100 @@ CREATE TABLE IF NOT EXISTS idempotent_commands (
 );
 """
 
-MIGRATIONS = ((1, MIGRATION_1),)
+MIGRATION_2 = """
+-- U7 durable integration, experiment and learning projections are created in
+-- MIGRATION_1 for fresh databases; this marker makes the schema evolution
+-- explicit for databases created before U7.
+CREATE TABLE IF NOT EXISTS integration_results (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    repository_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS experiments (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS learning_proposals (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    owner_scope TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS integration_results_status_idx ON integration_results(status);
+CREATE INDEX IF NOT EXISTS learning_proposals_owner_idx ON learning_proposals(owner_scope, owner_id);
+"""
+
+MIGRATION_3 = """
+CREATE TABLE IF NOT EXISTS project_capsules (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(entity_id),
+    repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_capsules_project_idx ON project_capsules(project_id, revision);
+"""
+
+MIGRATION_4 = """
+CREATE TABLE IF NOT EXISTS provider_execution_identities (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    attempt_id TEXT NOT NULL UNIQUE REFERENCES attempts(entity_id),
+    provider_name TEXT NOT NULL,
+    daemon_epoch TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    provider_state TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS provider_execution_attempt_idx
+    ON provider_execution_identities(attempt_id);
+CREATE INDEX IF NOT EXISTS provider_execution_state_idx
+    ON provider_execution_identities(provider_state);
+"""
+
+# The original U7 migration created ``integration_results`` without a
+# repository foreign key for databases that had already passed schema version
+# 1.  Keep the marker separate so the Python migration step can rebuild that
+# table safely (SQLite cannot add a foreign key with ALTER TABLE).
+MIGRATION_5 = ""
+
+MIGRATION_6 = """
+CREATE TABLE IF NOT EXISTS integration_result_quarantine (
+    entity_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    repository_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    quarantine_reason TEXT NOT NULL,
+    quarantined_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS integration_result_quarantine_reason_idx
+    ON integration_result_quarantine(quarantine_reason);
+"""
+
+MIGRATIONS = (
+    (1, MIGRATION_1),
+    (2, MIGRATION_2),
+    (3, MIGRATION_3),
+    (4, MIGRATION_4),
+    (5, MIGRATION_5),
+    (6, MIGRATION_6),
+)
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 
 def configure_connection(connection: sqlite3.Connection, *, busy_timeout_ms: int) -> None:
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA journal_mode = WAL")
+    # WAL plus FULL synchronous is the safest practical local SQLite profile:
+    # a committed transaction is not acknowledged until its WAL frames are
+    # flushed. Deployments on network filesystems are rejected separately;
+    # this setting cannot repair weak remote fsync semantics.
+    connection.execute("PRAGMA synchronous = FULL")
     connection.execute(f"PRAGMA busy_timeout = {max(1, int(busy_timeout_ms))}")
 
 
@@ -212,6 +321,7 @@ def apply_migrations(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now().isoformat()),
             )
+        _ensure_integration_result_foreign_key(connection)
         _sync_legacy_projects(connection, project_id=legacy_project_id)
         _sanitize_repository_locators(connection)
         if owns_transaction:
@@ -246,6 +356,54 @@ def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
     return connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
     ).fetchone() is not None
+
+
+def _ensure_integration_result_foreign_key(connection: sqlite3.Connection) -> None:
+    """Make fresh and pre-U8 schemas enforce repository ownership equally."""
+    if not _table_exists(connection, "integration_results"):
+        return
+    foreign_keys = connection.execute("PRAGMA foreign_key_list(integration_results)").fetchall()
+    if any(str(row[2]) == "repositories" and str(row[3]) == "repository_id" for row in foreign_keys):
+        return
+    connection.execute("ALTER TABLE integration_results RENAME TO integration_results_legacy")
+    connection.execute(
+        """
+        CREATE TABLE integration_results (
+            entity_id TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL,
+            repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+            status TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO integration_results (entity_id, revision, repository_id, status, payload_json)
+        SELECT legacy.entity_id, legacy.revision, legacy.repository_id, legacy.status, legacy.payload_json
+        FROM integration_results_legacy AS legacy
+        INNER JOIN repositories AS repository
+            ON repository.entity_id = legacy.repository_id
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO integration_result_quarantine (
+            entity_id, revision, repository_id, status, payload_json,
+            quarantine_reason, quarantined_at
+        )
+        SELECT legacy.entity_id, legacy.revision, legacy.repository_id,
+               legacy.status, legacy.payload_json, 'missing_repository', ?
+        FROM integration_results_legacy AS legacy
+        LEFT JOIN repositories AS repository
+            ON repository.entity_id = legacy.repository_id
+        WHERE repository.entity_id IS NULL
+        """,
+        (utc_now().isoformat(),),
+    )
+    connection.execute("DROP TABLE integration_results_legacy")
+    connection.execute("CREATE INDEX IF NOT EXISTS integration_results_status_idx ON integration_results(status)")
+    connection.execute("CREATE INDEX IF NOT EXISTS integration_results_repository_idx ON integration_results(repository_id)")
 
 
 def _sync_legacy_projects(

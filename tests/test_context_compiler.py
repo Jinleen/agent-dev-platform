@@ -7,6 +7,9 @@ from agent_dev_platform.control_plane.models import (
     Artifact,
     ContextBundle,
     InstructionManifest,
+    Project,
+    ProjectCapsuleSnapshot,
+    Repository,
     TaskContract,
     TrustLevel,
 )
@@ -60,6 +63,20 @@ class ContextCompilerTests(unittest.TestCase):
             self.store.get(InstructionManifest, first.instruction_manifest.manifest_id),
             first.instruction_manifest,
         )
+
+    def test_registered_context_persists_capsule_snapshot_and_reference(self) -> None:
+        self.store.save(Repository(name="repo", locator="git@example.com:team/repo.git", repository_id="repo_qml"))
+        self.store.save(Project(repository_id="repo_qml", name="qml", relative_root=".", project_id="project_qml"))
+        capsule = replace(self._capsule(), repository_id="repo_qml")
+        bundle = ContextCompiler(self.store).compile(
+            project_id="project_qml", global_policies=({},), workspace_contract={},
+            repository_constraints={"allowed_write_scopes": (".",)}, capsule=capsule,
+            task_contract=replace(self._contract(), repository_id="repo_qml"),
+        )
+        self.assertEqual(bundle.capsule_project_id, "project_qml")
+        capsules = self.store.query(ProjectCapsuleSnapshot, filters={"project_id": "project_qml"})
+        self.assertEqual(len(capsules), 1)
+        self.assertEqual(capsules[0].digest, bundle.capsule_digest)
 
     def test_project_capsule_requires_repository_provenance(self) -> None:
         with self.assertRaisesRegex(ValueError, "repository_path"):

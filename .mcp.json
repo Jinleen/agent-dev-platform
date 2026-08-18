@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "agent-dev-platform": {
+      "command": "agent-dev-mcp"
+    }
+  }
+}

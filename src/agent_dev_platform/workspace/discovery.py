@@ -39,6 +39,7 @@ _DOCUMENT_KINDS = {
     "CONCEPTS.md": "concepts",
     "STRATEGY.md": "strategy",
 }
+_SENSITIVE_ROOT_DIRS = {".ssh", ".gnupg", ".aws", ".config", ".docker", "secrets", "credentials"}
 
 
 @dataclass(frozen=True)
@@ -91,11 +92,30 @@ class RepositoryIdentity:
 
 
 class WorkspaceDiscovery:
-    def __init__(self, root: str | Path, *, max_file_bytes: int = 1_048_576) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        max_file_bytes: int = 1_048_576,
+        max_depth: int = 32,
+        max_repositories: int = 128,
+        max_scan_bytes: int = 64 * 1024 * 1024,
+        allowed_root: str | Path | None = None,
+    ) -> None:
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
             raise ValueError(f"workspace root must be a directory: {root}")
         self.max_file_bytes = max(1, int(max_file_bytes))
+        self.max_depth = max(0, int(max_depth))
+        self.max_repositories = max(1, int(max_repositories))
+        self.max_scan_bytes = max(1, int(max_scan_bytes))
+        if allowed_root is not None:
+            authorized = Path(allowed_root).expanduser().resolve()
+            if not self.root.is_relative_to(authorized):
+                raise ValueError("workspace root is outside the authorized discovery root")
+        if self.root.name.lower() in _SENSITIVE_ROOT_DIRS:
+            raise ValueError("workspace root is a sensitive directory")
+        self._scanned_bytes = 0
 
     def discover(self) -> DiscoveryResult:
         repository_paths = self._repository_paths()
@@ -127,6 +147,8 @@ class WorkspaceDiscovery:
                 (candidate / ".git").is_dir() or (candidate / ".git").is_file()
             ) and self._is_git_worktree(candidate):
                 paths.append(candidate)
+                if len(paths) >= self.max_repositories:
+                    break
         return tuple(sorted(set(paths), key=lambda path: self._relative(path)))
 
     def _workspace_dirs(self, path: Path):
@@ -135,6 +157,8 @@ class WorkspaceDiscovery:
             current = stack.pop()
             if current != path:
                 yield current
+            if len(current.relative_to(path).parts) >= self.max_depth:
+                continue
             try:
                 children = sorted(current.iterdir(), key=lambda item: item.name)
             except OSError:
@@ -154,6 +178,8 @@ class WorkspaceDiscovery:
             current = stack.pop()
             if current != repository:
                 yield current
+            if len(current.relative_to(repository).parts) >= self.max_depth:
+                continue
             try:
                 children = sorted(current.iterdir(), key=lambda item: item.name)
             except OSError:
@@ -272,6 +298,20 @@ class WorkspaceDiscovery:
             for path in self._repository_files(
                 repository, repository_dirs[repository]
             ):
+                try:
+                    file_size = path.stat().st_size
+                except OSError:
+                    diagnostics.append(
+                        f"skipped unreadable document: {self._relative(path)}"
+                    )
+                    continue
+                self._scanned_bytes += file_size
+                if self._scanned_bytes > self.max_scan_bytes:
+                    diagnostics.append("discovery scan byte budget exhausted")
+                    return (
+                        tuple(sorted({item.relative_path: item for item in documents}.values(), key=lambda item: item.relative_path)),
+                        tuple(sorted(set(diagnostics))),
+                    )
                 kind = _DOCUMENT_KINDS.get(path.name)
                 if kind is None:
                     repo_relative = path.relative_to(repository).as_posix()
@@ -284,7 +324,7 @@ class WorkspaceDiscovery:
                     if kind is None:
                         continue
                 try:
-                    if path.stat().st_size > self.max_file_bytes:
+                    if file_size > self.max_file_bytes:
                         diagnostics.append(
                             f"skipped oversized document: {self._relative(path)}"
                         )

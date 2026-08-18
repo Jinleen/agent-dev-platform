@@ -18,6 +18,10 @@ dev = [
   "pytest>=8.0",
 ]
 
+[project.scripts]
+agent-dev = "agent_dev_platform.interfaces.cli:main"
+agent-dev-mcp = "agent_dev_platform.interfaces.mcp_bridge:main"
+
 [build-system]
 requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"

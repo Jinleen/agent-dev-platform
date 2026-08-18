@@ -18,6 +18,15 @@ The core modules are standard-library only so they can be verified before extern
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
+## Codex Plugin 与本地 daemon
+
+```bash
+PYTHONPATH=src python3 -m agent_dev_platform.interfaces.cli daemon-start
+PYTHONPATH=src python3 -m agent_dev_platform.interfaces.cli health
+```
+
+Plugin 目录只提供入口；持久 SQLite、Artifact、token 和 endpoint 默认位于 `~/.agent-dev-platform/`，项目知识仍由 Workspace/Project 原目录拥有。详见 [docs/plugin-installation.md](docs/plugin-installation.md)、[docs/workspace-model.md](docs/workspace-model.md) 和 [docs/control-plane-protocol.md](docs/control-plane-protocol.md)。
+
 FastAPI, LangGraph, OpenAI Agents SDK, and Feishu SDK are declared as runtime dependencies for the full integration phase.
 
 ## Run The Local Control Service
@@ -31,18 +40,23 @@ AGENT_DEV_HTTP_PORT=18080 PYTHONPATH=src python3 -m agent_dev_platform.http_serv
 Smoke test:
 
 ```bash
-curl -sS http://127.0.0.1:18080/health
+TOKEN=$(cat ~/.agent-dev-platform/token)
+curl -sS http://127.0.0.1:18080/v1/health -H "Authorization: Bearer $TOKEN"
 curl -sS -X POST http://127.0.0.1:18080/projects \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"project_id":"project_demo","name":"Demo","repo_url":"git@example.com:team/demo.git"}'
 ```
 
 Runtime settings:
 
-- `AGENT_DEV_DB_PATH`: SQLite state path, default `agent-dev-platform.sqlite`.
+- `AGENT_DEV_DB_PATH`: SQLite state path, default `~/.agent-dev-platform/state.sqlite`.
 - `AGENT_DEV_SCRIPTS_DIR`: remote runner script directory, default `scripts/remote`.
 - `AGENT_DEV_HTTP_HOST`: HTTP bind host, default `127.0.0.1`.
 - `AGENT_DEV_HTTP_PORT`: HTTP bind port, default `8080`.
+- `AGENT_DEV_CAPABILITY_REPORT_PATH`: Codex capability diagnostics path, default `~/.agent-dev-platform/codex-capabilities.json`.
+- `AGENT_DEV_CODEX_TRANSPORT_TIMEOUT_SECONDS`: Codex App Server request timeout, default `120` seconds.
+- `AGENT_DEV_CODEX_MAX_LINE_BYTES` / `AGENT_DEV_CODEX_MAX_BUFFER_BYTES`: JSONL safety limits, default `1 MiB` / `2 MiB`.
 
 ## MVP Flow
 

@@ -1,0 +1,18 @@
+{
+  "name": "agent-dev-platform",
+  "description": "Local multi-project Agent control plane with durable orchestration, verification and learning ownership.",
+  "version": "0.1.0",
+  "author": {"name": "Agent Dev Platform Contributors"},
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Agent Dev Platform",
+    "shortDescription": "Local multi-project Agent control plane",
+    "longDescription": "Durable local orchestration, verification and learning ownership for Codex workflows.",
+    "developerName": "Agent Dev Platform Contributors",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Write"],
+    "defaultPrompt": ["发现并注册当前工作目录中的多个项目", "查看本地 Run、验证和阻塞原因", "比较多个 Project 的实验结果"]
+  }
+}

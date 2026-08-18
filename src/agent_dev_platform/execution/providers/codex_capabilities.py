@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import os
 import selectors
 import shutil
 import subprocess
 import tempfile
 import time
+import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -35,6 +38,8 @@ REQUIRED_FIELDS = (
 REQUIRED_LITERALS = ("never", "readOnly", "workspaceWrite")
 
 REPORT_VERSION = 1
+SUPPORTED_CODEX_MAJOR = 0
+MAX_PROBE_OUTPUT_BYTES = 256 * 1024
 
 _METHOD_FILE_NAMES = {
     "thread/start": "ThreadStartParams.json",
@@ -49,6 +54,10 @@ class CapabilityStatus(StrEnum):
     SUPPORTED = "supported"
     BLOCKED = "blocked"
     ERROR = "error"
+
+
+class _ProbeOutputLimitError(RuntimeError):
+    """A metadata probe exceeded the bounded diagnostic output budget."""
 
 
 @dataclass(frozen=True)
@@ -100,6 +109,56 @@ class CapabilityReport:
         payload["warnings"] = list(self.warnings)
         payload["capabilities"] = dict(sorted(self.capabilities.items()))
         return payload
+
+
+def persist_capability_report(report: CapabilityReport, path: str | Path) -> None:
+    """Atomically persist a redacted capability report for diagnostics.
+
+    The report is deliberately a cache/diagnostic artifact, never the source
+    of execution authorization.  A fresh preflight remains mandatory for a
+    Provider instance; this file only makes version/schema drift observable
+    across daemon restarts.
+    """
+
+    destination = Path(path).expanduser().resolve(strict=False)
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=destination.parent,
+            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            os.chmod(handle.name, 0o600)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+        directory_fd = os.open(destination.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+__all__ = [
+    "CapabilityReport",
+    "CapabilityStatus",
+    "ProcessTerminationResult",
+    "SchemaInspection",
+    "StdioProbeResult",
+    "build_capability_report",
+    "inspect_schema_bundle",
+    "persist_capability_report",
+    "probe_stdio",
+    "run_preflight",
+    "terminate_process_bounded",
+]
 
 
 def _walk_json(value: Any) -> Iterable[Any]:
@@ -266,6 +325,9 @@ def terminate_process_bounded(
 ) -> ProcessTerminationResult:
     """Stop one known child process and record whether force was required."""
 
+    if not math.isfinite(float(grace_seconds)) or grace_seconds <= 0:
+        raise ValueError("grace_seconds must be finite and positive")
+
     started = time.monotonic()
     if expected_pid is not None and process.pid != expected_pid:
         return ProcessTerminationResult(
@@ -305,13 +367,16 @@ def terminate_process_bounded(
 def probe_stdio(codex_executable: str, *, timeout_seconds: float = 5.0) -> StdioProbeResult:
     """Perform initialize over JSONL stdio without starting a model turn."""
 
+    if not math.isfinite(float(timeout_seconds)) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
+
     process = subprocess.Popen(
         [codex_executable, "app-server", "--stdio"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
+        text=False,
+        bufsize=0,
     )
     initialized = False
     detail = "initialize response was not observed"
@@ -327,37 +392,54 @@ def probe_stdio(codex_executable: str, *, timeout_seconds: float = 5.0) -> Stdio
                 "capabilities": {},
             },
         }
-        process.stdin.write(json.dumps(initialize, separators=(",", ":")) + "\n")
+        process.stdin.write((json.dumps(initialize, separators=(",", ":")) + "\n").encode("utf-8"))
         process.stdin.flush()
 
         selector = selectors.DefaultSelector()
-        selector.register(process.stdout, selectors.EVENT_READ)
+        stdout_fd = process.stdout.fileno()
+        os.set_blocking(stdout_fd, False)
+        selector.register(stdout_fd, selectors.EVENT_READ)
+        read_buffer = b""
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             events = selector.select(timeout=max(0.0, deadline - time.monotonic()))
             if not events:
                 break
-            line = process.stdout.readline()
-            if not line:
+            try:
+                chunk = os.read(stdout_fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
                 detail = "app server reached EOF before initialize completed"
                 break
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                detail = "app server emitted invalid JSONL"
+            read_buffer += chunk
+            if len(read_buffer) > MAX_PROBE_OUTPUT_BYTES:
+                detail = "app server probe output exceeded safety limit"
                 break
-            if message.get("id") == 1 and isinstance(message.get("result"), dict):
-                initialized_notification = {"method": "initialized", "params": {}}
-                process.stdin.write(
-                    json.dumps(initialized_notification, separators=(",", ":")) + "\n"
-                )
-                process.stdin.flush()
-                initialized = True
-                detail = "initialize completed over JSONL stdio"
+            lines = read_buffer.split(b"\n")
+            read_buffer = lines.pop() or b""
+            for raw_line in lines:
+                if not raw_line:
+                    continue
+                try:
+                    message = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    detail = "app server emitted invalid JSONL"
+                    break
+                if message.get("id") == 1 and isinstance(message.get("result"), dict):
+                    initialized_notification = {"method": "initialized", "params": {}}
+                    process.stdin.write((json.dumps(initialized_notification, separators=(",", ":")) + "\n").encode("utf-8"))
+                    process.stdin.flush()
+                    initialized = True
+                    detail = "initialize completed over JSONL stdio"
+                    break
+                if message.get("id") == 1 and "error" in message:
+                    detail = "app server rejected initialize"
+                    break
+            if initialized or detail != "initialize response was not observed":
                 break
-            if message.get("id") == 1 and "error" in message:
-                detail = "app server rejected initialize"
-                break
+        if not initialized and detail == "initialize response was not observed":
+            detail = "app server initialize handshake timed out"
     finally:
         if selector is not None:
             selector.close()
@@ -387,6 +469,8 @@ def build_capability_report(
     blockers.extend(additional_blockers)
     if not version:
         blockers.append("codex version could not be determined")
+    elif not _supported_codex_version(version):
+        blockers.append(f"codex version is outside the validated canary range: {version}")
     if not handshake_ok:
         blockers.append("JSONL stdio initialize handshake failed")
     if not termination_ok:
@@ -428,19 +512,72 @@ def build_capability_report(
     )
 
 
+def _supported_codex_version(version: str) -> bool:
+    match = re.search(r"(?<!\d)(\d+)\.\d+(?:\.\d+)?", str(version))
+    if match is None:
+        return False
+    return int(match.group(1)) == SUPPORTED_CODEX_MAJOR
+
+
 def _run_text(command: Sequence[str], *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    if not math.isfinite(float(timeout_seconds)) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
+    assert process.stdout is not None and process.stderr is not None
+    selector = selectors.DefaultSelector()
+    stdout_fd = process.stdout.fileno()
+    stderr_fd = process.stderr.fileno()
+    streams = {stdout_fd: process.stdout, stderr_fd: process.stderr}
+    for descriptor in streams:
+        os.set_blocking(descriptor, False)
+        selector.register(descriptor, selectors.EVENT_READ)
+    output = {descriptor: bytearray() for descriptor in streams}
+    started = time.monotonic()
+    timed_out = False
+    try:
+        while selector.get_map():
+            remaining = timeout_seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                timed_out = True
+                break
+            for key, _ in selector.select(timeout=remaining):
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fd)
+                    continue
+                output[key.fd].extend(chunk)
+                if sum(len(value) for value in output.values()) > MAX_PROBE_OUTPUT_BYTES:
+                    raise _ProbeOutputLimitError("codex metadata probe output exceeded safety limit")
+            if process.poll() is not None and not selector.get_map():
+                break
+        if timed_out:
+            terminate_process_bounded(process, grace_seconds=1.0, expected_pid=process.pid)
+            raise subprocess.TimeoutExpired(command, timeout_seconds)
+        returncode = process.wait(timeout=1.0)
+    except Exception:
+        if process.poll() is None:
+            terminate_process_bounded(process, grace_seconds=0.2, expected_pid=process.pid)
+        raise
+    finally:
+        selector.close()
+        process.stdout.close()
+        process.stderr.close()
+    return subprocess.CompletedProcess(
         command,
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=timeout_seconds,
+        returncode,
+        stdout=bytes(output[stdout_fd]).decode("utf-8", "replace"),
+        stderr=bytes(output[stderr_fd]).decode("utf-8", "replace"),
     )
 
 
 def run_preflight(
     *, codex_executable: str = "codex", schema_root: Path | None = None, timeout_seconds: float = 10.0
 ) -> CapabilityReport:
+    if not math.isfinite(float(timeout_seconds)) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
     resolved = shutil.which(codex_executable)
     if not resolved:
         schema = SchemaInspection(
@@ -463,7 +600,7 @@ def run_preflight(
     try:
         version_result = _run_text([resolved, "--version"], timeout_seconds=timeout_seconds)
         help_result = _run_text([resolved, "app-server", "--help"], timeout_seconds=timeout_seconds)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, _ProbeOutputLimitError) as exc:
         schema = SchemaInspection(
             status=CapabilityStatus.ERROR,
             schema_version=None,
@@ -472,7 +609,11 @@ def run_preflight(
             fields=(),
             literals=(),
             network_restricted_by_default=False,
-            blockers=("codex metadata probe timed out",),
+            blockers=(
+                "codex metadata probe timed out"
+                if isinstance(exc, subprocess.TimeoutExpired)
+                else "codex metadata probe output exceeded safety limit",
+            ),
         )
         return build_capability_report(
             version=None,
@@ -493,9 +634,13 @@ def run_preflight(
                     [resolved, "app-server", "generate-json-schema", "--out", str(generated)],
                     timeout_seconds=timeout_seconds,
                 )
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, _ProbeOutputLimitError) as exc:
                 generation = None
-                generation_blockers.append("schema generation timed out")
+                generation_blockers.append(
+                    "schema generation timed out"
+                    if isinstance(exc, subprocess.TimeoutExpired)
+                    else "schema generation output exceeded safety limit"
+                )
             if generation is not None and generation.returncode != 0:
                 generation_blockers.append("non-experimental schema generation failed")
             schema = inspect_schema_bundle(generated)

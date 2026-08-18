@@ -14,6 +14,7 @@ from agent_dev_platform.control_plane.models import (
     ContextBundle,
     ContextSource,
     InstructionManifest,
+    ProjectCapsuleSnapshot,
     TaskContract,
     TrustLevel,
 )
@@ -120,12 +121,19 @@ class ProjectCapsule:
             for document in project_documents
         ):
             known_gaps.append("project-specific agent instructions not found")
+        revision = manifest_revision or hashlib.sha256(
+            json.dumps(
+                [document.content_hash for document in project_documents],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:16]
         return cls(
             project_id=project_id,
             repository_id=repository_id,
             relative_root=relative_root,
             source_documents=project_documents,
             repository_path=repository_path,
+            revision=revision,
             build_commands=build_commands,
             test_commands=test_commands,
             manifest_kind=manifest_kind,
@@ -197,6 +205,9 @@ class ContextCompiler:
             capsule.constraints or {},
             task_contract,
         )
+        persisted_capsule: ProjectCapsuleSnapshot | None = None
+        if self.store is not None:
+            persisted_capsule = self._persist_capsule(capsule)
         sources: list[ContextSource] = []
         for index, policy in enumerate(global_policies):
             sources.append(
@@ -266,6 +277,11 @@ class ContextCompiler:
             manifest_id=f"manifest_{manifest_hash[:16]}",
             revision=capsule.revision,
             manifest_hash=manifest_hash,
+            source_hashes={
+                document.repository_relative_path: document.content_hash
+                for document in capsule.source_documents
+                if document.kind == "agent-instructions"
+            },
         )
         manifest = self._existing_manifest(manifest)
         bundle_digest = _digest(
@@ -276,6 +292,7 @@ class ContextCompiler:
                     "manifest_id": manifest.manifest_id,
                     "revision": manifest.revision,
                     "manifest_hash": manifest.manifest_hash,
+                    "source_hashes": dict(manifest.source_hashes),
                 },
                 "artifacts": [artifact.hash for artifact in dependency_artifacts],
             }
@@ -285,9 +302,40 @@ class ContextCompiler:
             instruction_manifest=manifest,
             input_artifacts=tuple(dependency_artifacts),
             bundle_id=f"bundle_{bundle_digest[:16]}",
+            capsule_project_id=capsule.project_id,
+            capsule_revision=capsule.revision,
+            capsule_digest=capsule.digest,
+            task_contract_id=task_contract.contract_id,
+            task_contract_revision=task_contract.revision,
         )
         bundle.validate()
         return self._persist(bundle)
+
+    def _persist_capsule(self, capsule: ProjectCapsule) -> ProjectCapsuleSnapshot:
+        snapshot = ProjectCapsuleSnapshot(
+            project_id=capsule.project_id,
+            repository_id=capsule.repository_id,
+            revision=capsule.revision,
+            digest=capsule.digest,
+            payload=capsule.to_portable(),
+            capsule_id=f"capsule_{capsule.project_id}_{capsule.revision}_{capsule.digest[:12]}",
+        )
+        try:
+            self.store.get(__import__("agent_dev_platform.control_plane.models", fromlist=["Project"] ).Project, capsule.project_id)  # type: ignore[union-attr]
+            self.store.get(__import__("agent_dev_platform.control_plane.models", fromlist=["Repository"] ).Repository, capsule.repository_id)  # type: ignore[union-attr]
+            existing = self.store.get(ProjectCapsuleSnapshot, snapshot.capsule_id)  # type: ignore[union-attr]
+        except KeyError as exc:
+            # Context compilation is also used by isolated unit tests and
+            # planning-only flows before registration.  In that phase the
+            # bundle still carries the immutable digest reference; durable
+            # capsule projection starts once Project/Repository are registered.
+            if "ProjectCapsuleSnapshot" not in str(exc):
+                return snapshot
+            self.store.save(snapshot)  # type: ignore[union-attr]
+            return snapshot
+        if existing.digest != snapshot.digest or existing.payload != snapshot.payload:
+            raise SnapshotConflict(f"ProjectCapsule identity collision: {snapshot.capsule_id}")
+        return existing
 
     def _existing_manifest(
         self, manifest: InstructionManifest
@@ -302,10 +350,12 @@ class ContextCompiler:
             existing.entries,
             existing.revision,
             existing.manifest_hash,
+            dict(existing.source_hashes),
         ) != (
             manifest.entries,
             manifest.revision,
             manifest.manifest_hash,
+            dict(manifest.source_hashes),
         ):
             raise SnapshotConflict(
                 f"InstructionManifest identity collision: {manifest.manifest_id}"
@@ -324,6 +374,13 @@ class ContextCompiler:
                 )
                 if existing != bundle.instruction_manifest:
                     raise
+            for artifact in bundle.input_artifacts:
+                try:
+                    self.store.save(artifact)
+                except SnapshotConflict:
+                    existing_artifact = self.store.get(Artifact, artifact.artifact_id)
+                    if existing_artifact != artifact:
+                        raise
             try:
                 self.store.save(bundle)
             except SnapshotConflict:

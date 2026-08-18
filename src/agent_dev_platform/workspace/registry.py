@@ -89,6 +89,7 @@ class WorkspaceRegistry:
     ) -> RegisteredWorkspace:
         workspace = Workspace(
             name=name or Path(result.root).name,
+            knowledge_root=str(Path(result.root).resolve()),
             **({"workspace_id": workspace_id} if workspace_id else {}),
         )
         existing_workspace = self._get_optional(Workspace, workspace.workspace_id)
@@ -212,6 +213,7 @@ class WorkspaceRegistry:
                     project_id=self._stable_id(
                         "project", f"{repository_id}\0{discovered.relative_path}"
                     ),
+                    knowledge_root=str((Path(result.root) / discovered.repository_path / discovered.relative_path).resolve()),
                 )
                 existing_project = self._get_optional(Project, project.project_id)
                 if existing_project is not None and existing_project.name != project.name:
@@ -230,6 +232,8 @@ class WorkspaceRegistry:
                             f"project changed concurrently: {project.project_id}"
                         )
                     project = refreshed_project
+                elif existing_project is not None:
+                    project = existing_project
                 else:
                     project = self._insert_or_validate(project)
                 projects.append(project)
@@ -259,6 +263,29 @@ class WorkspaceRegistry:
                 else:
                     binding = existing_binding
                 bindings.append(binding)
+
+            # Workspace owns the aggregate membership projection as well as
+            # the individually persisted Repository/Project/Binding rows.
+            # Update it with one CAS at the end of registration so concurrent
+            # registrations cannot silently pass a revision pre-check while
+            # losing membership changes.
+            repository_map = {item.repository_id: item for item in workspace.repositories}
+            repository_map.update({item.repository_id: item for item in repositories})
+            project_map = {item.project_id: item for item in workspace.projects}
+            project_map.update({item.project_id: item for item in projects})
+            binding_map = {item.binding_id: item for item in workspace.bindings}
+            binding_map.update({item.binding_id: item for item in bindings})
+            merged = replace(
+                workspace,
+                repositories=tuple(sorted(repository_map.values(), key=lambda item: item.repository_id)),
+                projects=tuple(sorted(project_map.values(), key=lambda item: item.project_id)),
+                bindings=tuple(sorted(binding_map.values(), key=lambda item: item.binding_id)),
+            )
+            if merged.repositories != workspace.repositories or merged.projects != workspace.projects or merged.bindings != workspace.bindings:
+                updated_workspace = replace(merged, revision=workspace.revision + 1)
+                if not self.store.compare_and_set(Workspace, workspace.workspace_id, workspace.revision, updated_workspace):
+                    raise SnapshotConflict(f"workspace changed concurrently: {workspace.workspace_id}")
+                workspace = updated_workspace
 
         return RegisteredWorkspace(
             workspace,
@@ -386,6 +413,7 @@ class WorkspaceRegistry:
                 relative_root=str(item["relative_root"]),
                 project_id=str(item["project_id"]),
                 revision=int(item.get("revision", 0)),
+                knowledge_root=None,
             )
             for raw in package.get("projects", ())
             for item in (_require_mapping(raw, "project"),)
@@ -538,7 +566,7 @@ def _semantic(snapshot: Any) -> dict[str, Any]:
 
 def _portable_entity(value: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(value)
-    for key in ("repositories", "projects", "bindings", "created_at", "bound_at"):
+    for key in ("repositories", "projects", "bindings", "created_at", "bound_at", "knowledge_root"):
         result.pop(key, None)
     return result
 

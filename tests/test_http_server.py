@@ -1,5 +1,7 @@
 import json
+import socket
 import threading
+import time
 import unittest
 from contextlib import closing
 from http import HTTPStatus
@@ -104,6 +106,63 @@ class HttpServerTests(unittest.TestCase):
         self.assert_json_response(status, content_type, HTTPStatus.BAD_REQUEST)
         self.assertIn("task not found", payload["error"])
         self.assertIn("missing", payload["error"])
+
+    def test_partial_request_body_times_out_and_server_can_drain(self) -> None:
+        self.server.RequestHandlerClass.request_read_timeout = 0.1  # type: ignore[attr-defined]
+        host, port = self.server.server_address
+        client = socket.create_connection((host, port), timeout=2)
+        self.addCleanup(client.close)
+        client.sendall(
+            b"POST /projects HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 8\r\n\r\n"
+            b"{\"x"
+        )
+        client.settimeout(2)
+        response = b""
+        while b"\r\n\r\n" not in response or len(response) < int(response.split(b"Content-Length: ", 1)[1].split(b"\r\n", 1)[0]) + response.index(b"\r\n\r\n") + 4:
+            response += client.recv(4096)
+        self.assertIn(b"400", response)
+        self.assertIn(b"request body read timed out", response)
+        self.assertTrue(self.server.wait_for_request_drain(timeout=1.0))  # type: ignore[attr-defined]
+        self.server.shutdown()
+        self.thread.join(timeout=2)
+        self.assertFalse(self.thread.is_alive())
+
+    def test_slow_connections_cannot_create_threads_beyond_concurrency_limit(self) -> None:
+        server = create_server(
+            ControlService.in_memory("scripts/remote"),
+            "127.0.0.1",
+            0,
+            max_concurrency=2,
+        )
+        server.RequestHandlerClass.request_read_timeout = 2.0  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        clients: list[socket.socket] = []
+        try:
+            host, port = server.server_address
+            for _ in range(12):
+                clients.append(socket.create_connection((host, port), timeout=2))
+
+            deadline = time.monotonic() + 1.0
+            peak_active_threads = 0
+            while time.monotonic() < deadline:
+                with server._request_condition:  # type: ignore[attr-defined]
+                    active_threads = len(server._active_request_threads)  # type: ignore[attr-defined]
+                peak_active_threads = max(peak_active_threads, active_threads)
+                time.sleep(0.01)
+
+            self.assertEqual(peak_active_threads, 2)
+        finally:
+            for client in clients:
+                client.close()
+            self.assertTrue(server.wait_for_request_drain(timeout=3.0))  # type: ignore[attr-defined]
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+            self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":

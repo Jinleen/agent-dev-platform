@@ -34,6 +34,7 @@ from agent_dev_platform.control_plane import sqlite_store as sqlite_store_module
 from agent_dev_platform.control_plane.sqlite_store import (
     FencingConflict,
     IdempotencyConflict,
+    IdempotentCommandInProgress,
     LeaseConflict,
     SQLiteControlPlaneStore,
     StoreBusy,
@@ -93,12 +94,90 @@ class ControlPlaneStoreTests(unittest.TestCase):
             "attempts", "leases", "artifacts", "handoffs", "approval_requests",
             "approval_grants", "daemon_instances", "events", "idempotent_commands",
         }
+        expected.update({"integration_results", "experiments", "learning_proposals"})
         self.assertTrue(expected.issubset(set(first["tables"])))
         self.assertEqual(first["schema_version"], second["schema_version"])
         self.assertEqual(first["migration_count"], second["migration_count"])
         self.assertEqual(first["journal_mode"], "wal")
         self.assertEqual(first["foreign_keys"], 1)
         self.assertGreater(first["busy_timeout"], 0)
+
+    def test_integration_results_enforce_repository_foreign_key_on_fresh_schema(self) -> None:
+        store = self._initialize()
+        foreign_keys = store._connect().execute("PRAGMA foreign_key_list(integration_results)").fetchall()  # type: ignore[attr-defined]
+        self.assertTrue(any(row[2] == "repositories" and row[3] == "repository_id" for row in foreign_keys))
+
+    def test_legacy_integration_results_quarantines_orphans_and_preserves_valid_rows(self) -> None:
+        connection = sqlite3.connect(self.db_path)
+        connection.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations(version, applied_at) VALUES (1, 'now'), (2, 'now'), (3, 'now'), (4, 'now');
+            CREATE TABLE repositories (entity_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload_json TEXT NOT NULL);
+            CREATE TABLE integration_results (
+                entity_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                repository_id TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL
+            );
+            """
+        )
+        connection.execute(
+            "INSERT INTO repositories(entity_id, revision, payload_json) VALUES (?, ?, ?)",
+            ("repo_valid", 0, "{}"),
+        )
+        connection.executemany(
+            "INSERT INTO integration_results(entity_id, revision, repository_id, status, payload_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                ("integration_valid", 1, "repo_valid", "committed", '{"value":"valid"}'),
+                ("integration_orphan", 2, "repo_missing", "failed", '{"value":"orphan"}'),
+            ),
+        )
+        connection.commit()
+
+        migrations_module.apply_migrations(connection)
+        migrations_module.apply_migrations(connection)
+
+        foreign_keys = connection.execute("PRAGMA foreign_key_list(integration_results)").fetchall()
+        self.assertTrue(any(row[2] == "repositories" and row[3] == "repository_id" for row in foreign_keys))
+        migrated = connection.execute(
+            "SELECT entity_id, revision, repository_id, status, payload_json FROM integration_results"
+        ).fetchall()
+        self.assertEqual(
+            migrated,
+            [("integration_valid", 1, "repo_valid", "committed", '{"value":"valid"}')],
+        )
+        quarantined = connection.execute(
+            "SELECT entity_id, revision, repository_id, status, payload_json, quarantine_reason "
+            "FROM integration_result_quarantine"
+        ).fetchall()
+        self.assertEqual(
+            quarantined,
+            [
+                (
+                    "integration_orphan",
+                    2,
+                    "repo_missing",
+                    "failed",
+                    '{"value":"orphan"}',
+                    "missing_repository",
+                )
+            ],
+        )
+        self.assertEqual(connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], migrations_module.CURRENT_SCHEMA_VERSION)
+        connection.close()
+
+        self.store.initialize()
+        self.assertEqual(
+            self.store.schema_diagnostics()["migration_quarantine"],
+            {
+                "integration_results": {
+                    "count": 1,
+                    "reason_counts": {"missing_repository": 1},
+                    "sample_entity_ids": ["integration_orphan"],
+                }
+            },
+        )
 
     def test_legacy_projects_migrate_without_url_deduplication_or_history_fabrication(self) -> None:
         legacy = SQLiteStore(self.db_path)
@@ -282,6 +361,14 @@ class ControlPlaneStoreTests(unittest.TestCase):
         self.assertFalse(store.compare_and_set(WorkItem, item.work_item_id, 0, second))
         self.assertEqual(store.get(WorkItem, item.work_item_id).revision, 1)
 
+    def test_compare_and_set_rejects_non_monotonic_snapshot_revision(self) -> None:
+        store = self._initialize()
+        item = store.save(WorkItem(title="CAS", task_contract_id="contract_1", work_item_id="work_1"))
+        with self.assertRaisesRegex(ValueError, r"expected_revision \+ 1"):
+            store.compare_and_set(WorkItem, item.work_item_id, 0, item)
+        with self.assertRaisesRegex(ValueError, r"expected_revision \+ 1"):
+            store.compare_and_set(WorkItem, item.work_item_id, 0, item.transition(WorkItemStatus.READY).transition(WorkItemStatus.BLOCKED))
+
     def test_save_is_insert_only_and_lease_requires_fenced_lifecycle_methods(self) -> None:
         store = self._initialize()
         workspace = store.save(Workspace(name="Original", workspace_id="workspace_1"))
@@ -315,6 +402,114 @@ class ControlPlaneStoreTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         with self.assertRaises(IdempotencyConflict):
             store.execute_idempotent("command_1", "payload_b", create)
+
+    def test_artifact_hash_filter_uses_normalized_index_column(self) -> None:
+        store = self._initialize()
+        store.save(Artifact(kind="evidence", hash="wanted", uri="memory://wanted"))
+        store.save(Artifact(kind="evidence", hash="other", uri="memory://other"))
+        statements: list[str] = []
+        connection = store._connect()  # type: ignore[attr-defined]
+        connection.set_trace_callback(statements.append)
+        self.addCleanup(connection.set_trace_callback, None)
+
+        matches = store.query(Artifact, filters={"hash": "wanted"})
+
+        self.assertEqual([item.hash for item in matches], ["wanted"])
+        self.assertTrue(
+            any("WHERE content_hash = 'wanted'" in statement for statement in statements),
+            statements,
+        )
+
+    def test_staged_idempotent_value_runs_operation_outside_store_transaction(self) -> None:
+        store = self._initialize()
+        operation_started = threading.Event()
+        release_operation = threading.Event()
+        operation_finished = threading.Event()
+        results: list[dict[str, bool]] = []
+        calls = 0
+
+        def operation() -> dict[str, bool]:
+            nonlocal calls
+            calls += 1
+            self.assertEqual(int(getattr(store._transaction_state, "depth", 0)), 0)  # type: ignore[attr-defined]
+            operation_started.set()
+            self.assertTrue(release_operation.wait(timeout=2))
+            return {"ok": True}
+
+        def execute() -> None:
+            try:
+                results.append(
+                    store.execute_staged_idempotent_value(
+                        "command_staged",
+                        "payload_staged",
+                        {"action": "worker_start", "work_item_id": "work_1"},
+                        operation,
+                    )
+                )
+            finally:
+                operation_finished.set()
+
+        worker = threading.Thread(target=execute)
+        worker.start()
+        self.assertTrue(operation_started.wait(timeout=2))
+
+        reader_finished = threading.Event()
+
+        def read_store() -> None:
+            store.schema_diagnostics()
+            reader_finished.set()
+
+        reader = threading.Thread(target=read_store)
+        reader.start()
+        self.assertTrue(reader_finished.wait(timeout=1), "staged external I/O held the Store lock")
+        with self.assertRaises(IdempotentCommandInProgress):
+            store.execute_staged_idempotent_value(
+                "command_staged",
+                "payload_staged",
+                {"action": "worker_start", "work_item_id": "work_1"},
+                operation,
+            )
+
+        release_operation.set()
+        self.assertTrue(operation_finished.wait(timeout=2))
+        worker.join(timeout=2)
+        reader.join(timeout=2)
+        self.assertEqual(results, [{"ok": True}])
+        self.assertEqual(
+            store.execute_staged_idempotent_value(
+                "command_staged",
+                "payload_staged",
+                {"action": "worker_start", "work_item_id": "work_1"},
+                operation,
+            ),
+            {"ok": True},
+        )
+        self.assertEqual(calls, 1)
+
+    def test_staged_idempotent_value_preserves_intent_after_ambiguous_failure(self) -> None:
+        store = self._initialize()
+        calls = 0
+
+        def fail_after_external_side_effect() -> dict[str, bool]:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("provider start outcome is unknown")
+
+        with self.assertRaisesRegex(RuntimeError, "outcome is unknown"):
+            store.execute_staged_idempotent_value(
+                "command_ambiguous",
+                "payload_ambiguous",
+                {"action": "worker_start", "work_item_id": "work_1"},
+                fail_after_external_side_effect,
+            )
+        with self.assertRaises(IdempotentCommandInProgress):
+            store.execute_staged_idempotent_value(
+                "command_ambiguous",
+                "payload_ambiguous",
+                {"action": "worker_start", "work_item_id": "work_1"},
+                fail_after_external_side_effect,
+            )
+        self.assertEqual(calls, 1)
 
     def test_concurrent_lease_claim_has_one_owner_and_revision_checked_heartbeat(self) -> None:
         store = self._initialize()

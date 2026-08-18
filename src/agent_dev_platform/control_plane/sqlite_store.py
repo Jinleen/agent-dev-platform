@@ -4,33 +4,50 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import types
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, fields, is_dataclass
-from datetime import datetime
+from dataclasses import replace
 from enum import StrEnum
-from functools import cache
 from pathlib import Path
 from threading import RLock, local
-from typing import Any, TypeVar, Union, cast, get_args, get_origin, get_type_hints
+from typing import Any, TypeVar
 
-from .migrations import CURRENT_SCHEMA_VERSION, apply_migrations, configure_connection
+from ._sqlite_admin import SQLiteAdminMixin
+from ._sqlite_codec import (
+    ENTITY_SPECS as _ENTITY_SPECS,
+    FILTER_COLUMNS_BY_TYPE as _FILTER_COLUMNS_BY_TYPE,
+    TYPE_BY_NAME as _TYPE_BY_NAME,
+    EntitySpec as _EntitySpec,
+    portable_value as _portable_value,
+    projection_values as _projection_values,
+    snapshot_from_json as _snapshot_from_json,
+    snapshot_json as _snapshot_json,
+)
+from ._sqlite_errors import (
+    FencingConflict,
+    IdempotencyConflict,
+    IdempotentCommandInProgress,
+    LeaseConflict,
+    SnapshotConflict,
+    StoreBusy,
+)
+from ._sqlite_idempotency import SQLiteIdempotencyMixin
+from .migrations import CURRENT_SCHEMA_VERSION, configure_connection
 from .models import (
     ApprovalGrant,
     ApprovalRequest,
     Artifact,
     Attempt,
     Checkout,
-    ContextBundle,
     Event,
     Handoff,
-    InstructionManifest,
+    IntegrationResult,
     Lease,
     LeaseStatus,
     Project,
+    ProjectCapsuleSnapshot,
+    ProviderExecutionIdentity,
     ProjectBinding,
-    Repository,
     Run,
     Snapshot,
     TaskContract,
@@ -41,56 +58,6 @@ from .models import (
 
 
 SnapshotT = TypeVar("SnapshotT", bound=Snapshot)
-
-
-class StoreBusy(RuntimeError):
-    """SQLite could not acquire its lock within the configured timeout."""
-
-
-class IdempotencyConflict(RuntimeError):
-    """An idempotency key was reused with a different payload."""
-
-
-class LeaseConflict(RuntimeError):
-    """A lease claim or heartbeat lost a concurrency race."""
-
-
-class FencingConflict(RuntimeError):
-    """A write came from a daemon instance that is no longer authoritative."""
-
-
-class SnapshotConflict(RuntimeError):
-    """A snapshot create collided with an existing stable identity."""
-
-
-@dataclass(frozen=True)
-class _EntitySpec:
-    table: str
-    id_attribute: str
-
-
-_ENTITY_SPECS: dict[type[Snapshot], _EntitySpec] = {
-    Workspace: _EntitySpec("workspaces", "workspace_id"),
-    Repository: _EntitySpec("repositories", "repository_id"),
-    Project: _EntitySpec("projects", "project_id"),
-    ProjectBinding: _EntitySpec("project_bindings", "binding_id"),
-    Checkout: _EntitySpec("checkouts", "checkout_id"),
-    Run: _EntitySpec("runs", "run_id"),
-    TaskContract: _EntitySpec("task_contracts", "contract_id"),
-    WorkItem: _EntitySpec("work_items", "work_item_id"),
-    InstructionManifest: _EntitySpec("instruction_manifests", "manifest_id"),
-    ContextBundle: _EntitySpec("context_bundles", "bundle_id"),
-    Attempt: _EntitySpec("attempts", "attempt_id"),
-    Lease: _EntitySpec("leases", "lease_id"),
-    Artifact: _EntitySpec("artifacts", "artifact_id"),
-    Handoff: _EntitySpec("handoffs", "handoff_id"),
-    ApprovalRequest: _EntitySpec("approval_requests", "request_id"),
-    ApprovalGrant: _EntitySpec("approval_grants", "grant_id"),
-}
-_TYPE_BY_NAME: dict[str, type[Snapshot]] = {
-    entity_type.__name__: entity_type for entity_type in _ENTITY_SPECS
-}
-_TYPE_BY_NAME[Event.__name__] = Event
 
 
 class _TransactionHandle:
@@ -110,7 +77,7 @@ class _TransactionHandle:
             self.completed = True
 
 
-class SQLiteControlPlaneStore:
+class SQLiteControlPlaneStore(SQLiteAdminMixin, SQLiteIdempotencyMixin):
     """Normalized projections plus append-only events in one SQLite database."""
 
     def __init__(self, db_path: str | Path, *, busy_timeout_ms: int = 5_000) -> None:
@@ -119,52 +86,6 @@ class SQLiteControlPlaneStore:
         self._connection: sqlite3.Connection | None = None
         self._lock = RLock()
         self._transaction_state = local()
-
-    def initialize(self) -> None:
-        with self._lock:
-            connection = self._connect()
-            try:
-                apply_migrations(connection)
-                connection.commit()
-            except sqlite3.OperationalError as exc:
-                if connection.in_transaction:
-                    connection.rollback()
-                self._raise_operational(exc)
-
-    def close(self) -> None:
-        with self._lock:
-            if self._connection is not None:
-                self._connection.close()
-                self._connection = None
-
-    def schema_diagnostics(self) -> dict[str, Any]:
-        with self._lock:
-            connection = self._connect()
-            tables = [
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-                )
-            ]
-            indexes = [
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name"
-                )
-            ]
-            version_row = connection.execute(
-                "SELECT COALESCE(MAX(version), 0), COUNT(*) FROM schema_migrations"
-            ).fetchone()
-            return {
-                "schema_version": int(version_row[0]),
-                "migration_count": int(version_row[1]),
-                "current_schema_version": CURRENT_SCHEMA_VERSION,
-                "tables": tables,
-                "indexes": indexes,
-                "journal_mode": str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower(),
-                "foreign_keys": int(connection.execute("PRAGMA foreign_keys").fetchone()[0]),
-                "busy_timeout": int(connection.execute("PRAGMA busy_timeout").fetchone()[0]),
-            }
 
     @contextmanager
     def transaction(self) -> Iterator[_TransactionHandle]:
@@ -234,20 +155,100 @@ class SQLiteControlPlaneStore:
         filters: Mapping[str, Any] | None = None,
     ) -> list[SnapshotT]:
         spec = self._spec_for(entity_type)
+        filters = dict(filters or {})
+        # Use normalized projection columns for the high-frequency scheduler
+        # queries.  Unknown snapshot fields retain the old Python fallback.
+        filter_columns = _FILTER_COLUMNS_BY_TYPE.get(entity_type, {})
+        sql_filters = [
+            (filter_columns[key], value)
+            for key, value in filters.items()
+            if key in filter_columns
+        ]
+        python_filters = {key: value for key, value in filters.items() if key not in filter_columns}
         with self._lock:
-            rows = self._connect().execute(
-                f"SELECT payload_json FROM {spec.table} ORDER BY entity_id"
-            ).fetchall()
+            query = f"SELECT payload_json FROM {spec.table}"
+            parameters: list[Any] = []
+            if sql_filters:
+                clauses = []
+                for column, value in sql_filters:
+                    if value is None:
+                        clauses.append(f"{column} IS NULL")
+                    else:
+                        clauses.append(f"{column} = ?")
+                        parameters.append(value.value if isinstance(value, StrEnum) else value)
+                query += " WHERE " + " AND ".join(clauses)
+            query += " ORDER BY entity_id"
+            rows = self._connect().execute(query, tuple(parameters)).fetchall()
         snapshots = [
             _snapshot_from_json(entity_type, str(row["payload_json"])) for row in rows
         ]
-        if filters:
+        if python_filters:
             snapshots = [
                 snapshot
                 for snapshot in snapshots
-                if all(getattr(snapshot, key, object()) == value for key, value in filters.items())
+                if all(getattr(snapshot, key, object()) == value for key, value in python_filters.items())
             ]
         return snapshots
+
+    def query_page(
+        self,
+        entity_type: type[SnapshotT],
+        *,
+        page_size: int,
+        after_entity_id: str | None = None,
+        filters: Mapping[str, Any] | None = None,
+    ) -> list[SnapshotT]:
+        """Fetch one bounded entity page without materializing the table."""
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        spec = self._spec_for(entity_type)
+        filters = dict(filters or {})
+        filter_columns = _FILTER_COLUMNS_BY_TYPE.get(entity_type, {})
+        if any(key not in filter_columns for key in filters):
+            raise ValueError("query_page only supports indexed filters for this entity")
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if after_entity_id is not None:
+            clauses.append("entity_id > ?")
+            parameters.append(after_entity_id)
+        for key, value in filters.items():
+            column = filter_columns[key]
+            if value is None:
+                clauses.append(f"{column} IS NULL")
+            else:
+                clauses.append(f"{column} = ?")
+                parameters.append(value.value if isinstance(value, StrEnum) else value)
+        query = f"SELECT payload_json FROM {spec.table}"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY entity_id LIMIT ?"
+        parameters.append(page_size + 1)
+        with self._lock:
+            rows = self._connect().execute(query, tuple(parameters)).fetchall()
+        return [_snapshot_from_json(entity_type, str(row["payload_json"])) for row in rows]
+
+    def events_page(self, *, page_size: int, after_event_id: str | None = None) -> list[Event]:
+        """Fetch a bounded event page in append order."""
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        with self._lock:
+            if after_event_id is None:
+                rows = self._connect().execute(
+                    "SELECT payload_json FROM events ORDER BY sequence LIMIT ?",
+                    (page_size + 1,),
+                ).fetchall()
+            else:
+                rows = self._connect().execute(
+                    "SELECT payload_json FROM events WHERE sequence > "
+                    "(SELECT sequence FROM events WHERE event_id = ?) "
+                    "ORDER BY sequence LIMIT ?",
+                    (after_event_id, page_size + 1),
+                ).fetchall()
+                if not rows and self._connect().execute(
+                    "SELECT 1 FROM events WHERE event_id = ?", (after_event_id,)
+                ).fetchone() is None:
+                    raise KeyError(f"event not found: {after_event_id}")
+        return [_snapshot_from_json(Event, str(row["payload_json"])) for row in rows]
 
     def compare_and_set(
         self,
@@ -258,6 +259,12 @@ class SQLiteControlPlaneStore:
     ) -> bool:
         if type(snapshot) is not entity_type:
             raise TypeError("snapshot type does not match entity_type")
+        if entity_type is IntegrationResult:
+            # Integration state crosses the Git/SQLite crash boundary and may
+            # only be changed by the currently active daemon generation.
+            # Keep this guard here as a final backstop for callers that do not
+            # use the higher-level Integrator methods.
+            raise FencingConflict("IntegrationResult CAS requires a fenced write")
         self._reject_generic_lease(snapshot)
         spec = self._spec_for(entity_type)
         if getattr(snapshot, spec.id_attribute) != entity_id:
@@ -268,50 +275,6 @@ class SQLiteControlPlaneStore:
                 expected_revision=expected_revision,
                 fencing_token=None,
             )
-
-    def execute_idempotent(
-        self,
-        command_id: str,
-        payload_digest: str,
-        operation: Callable[[], SnapshotT],
-    ) -> SnapshotT:
-        if not command_id or not payload_digest:
-            raise ValueError("command_id and payload_digest are required")
-        with self.transaction():
-            row = self._connect().execute(
-                "SELECT payload_digest, result_type, result_json "
-                "FROM idempotent_commands WHERE command_id = ?",
-                (command_id,),
-            ).fetchone()
-            if row is not None:
-                if str(row["payload_digest"]) != payload_digest:
-                    raise IdempotencyConflict(
-                        f"idempotency key has a different payload: {command_id}"
-                    )
-                return cast(
-                    SnapshotT,
-                    self._restore_result(str(row["result_type"]), str(row["result_json"])),
-                )
-
-            result = operation()
-            if not isinstance(result, Snapshot):
-                raise TypeError("idempotent operation must return a Snapshot")
-            self._require_supported(result, allow_event=True)
-            self._connect().execute(
-                """
-                INSERT INTO idempotent_commands
-                    (command_id, payload_digest, result_type, result_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    command_id,
-                    payload_digest,
-                    type(result).__name__,
-                    _snapshot_json(result),
-                    utc_now().isoformat(),
-                ),
-            )
-            return result
 
     def append_event(self, event: Event) -> Event:
         with self._write_scope():
@@ -328,6 +291,16 @@ class SQLiteControlPlaneStore:
                     event.kind,
                     _snapshot_json(event),
                 ),
+            )
+        return event
+
+    def append_event_fenced(self, event: Event, *, fencing_token: int) -> Event:
+        """Append an event only while the caller's daemon generation is active."""
+        with self.transaction():
+            self._assert_fencing_token(fencing_token)
+            self._connect().execute(
+                "INSERT INTO events (event_id, entity_id, revision, kind, payload_json) VALUES (?, ?, ?, ?, ?)",
+                (event.event_id, event.entity_id, event.revision, event.kind, _snapshot_json(event)),
             )
         return event
 
@@ -445,6 +418,90 @@ class SQLiteControlPlaneStore:
                 raise LeaseConflict("lease release lost its revision or ownership")
         return lease
 
+    def adopt_lease(
+        self,
+        lease: Lease,
+        *,
+        expected_revision: int,
+        fencing_token: int,
+    ) -> Lease:
+        """Transfer an active lease to the current daemon generation.
+
+        A resumed provider keeps the same Attempt/Lease identity, but all
+        subsequent lifecycle writes must carry the new fencing token.  This
+        explicit operation changes only the lease revision and ownership
+        projection; it never extends an expired lease or changes its holder.
+        """
+        if lease.status is not LeaseStatus.ACTIVE:
+            raise LeaseConflict("only an active lease can be adopted")
+        adopted = replace(lease, revision=lease.revision + 1)
+        with self.transaction():
+            self._assert_fencing_token(fencing_token)
+            updated = self._update_snapshot(
+                adopted,
+                expected_revision=expected_revision,
+                fencing_token=fencing_token,
+                extra_where="status = ?",
+                extra_parameters=(LeaseStatus.ACTIVE.value,),
+            )
+            if not updated:
+                raise LeaseConflict("lease adoption lost its revision or active state")
+        return adopted
+
+    def adopt_lease_and_update_provider_identity(
+        self,
+        lease: Lease,
+        identity: ProviderExecutionIdentity,
+        *,
+        expected_lease_revision: int,
+        expected_identity_revision: int,
+        fencing_token: int,
+    ) -> tuple[Lease, ProviderExecutionIdentity]:
+        """Atomically adopt a lease and persist its resumed provider identity."""
+        if lease.status is not LeaseStatus.ACTIVE:
+            raise LeaseConflict("only an active lease can be adopted")
+        if identity.revision != expected_identity_revision + 1:
+            raise ValueError("provider identity revision must advance exactly once")
+        adopted = replace(lease, revision=lease.revision + 1)
+        with self.transaction():
+            self._assert_fencing_token(fencing_token)
+            if not self._update_snapshot(
+                adopted,
+                expected_revision=expected_lease_revision,
+                fencing_token=fencing_token,
+                extra_where="status = ?",
+                extra_parameters=(LeaseStatus.ACTIVE.value,),
+            ):
+                raise LeaseConflict("lease adoption lost its revision or active state")
+            if not self._update_snapshot(
+                identity,
+                expected_revision=expected_identity_revision,
+                fencing_token=fencing_token,
+            ):
+                raise FencingConflict("provider identity changed during lease adoption")
+        return adopted, identity
+
+    def expire_lease(
+        self,
+        lease: Lease,
+        *,
+        expected_revision: int,
+        fencing_token: int,
+    ) -> Lease:
+        """Expire a lease during recovery, fencing the previous daemon owner."""
+        if lease.status is not LeaseStatus.EXPIRED:
+            raise LeaseConflict("lease must be expired before persistence")
+        with self.transaction():
+            self._assert_fencing_token(fencing_token)
+            updated = self._update_snapshot(
+                lease,
+                expected_revision=expected_revision,
+                fencing_token=fencing_token,
+            )
+            if not updated:
+                raise LeaseConflict("lease expiry lost its revision")
+        return lease
+
     def save_fenced(
         self,
         snapshot: SnapshotT,
@@ -462,6 +519,29 @@ class SQLiteControlPlaneStore:
                 fencing_token=fencing_token,
             ):
                 raise FencingConflict("fenced write lost its expected revision")
+        return snapshot
+
+    def save_new_fenced(
+        self,
+        snapshot: SnapshotT,
+        *,
+        fencing_token: int,
+    ) -> SnapshotT:
+        """Insert a new snapshot only while this daemon generation is active."""
+        self._require_supported(snapshot)
+        self._reject_generic_lease(snapshot)
+        try:
+            with self.transaction():
+                self._assert_fencing_token(fencing_token)
+                self._insert_snapshot(snapshot, fencing_token=fencing_token)
+        except sqlite3.IntegrityError as exc:
+            spec = _ENTITY_SPECS[type(snapshot)]
+            if f"{spec.table}.entity_id" not in str(exc):
+                raise
+            entity_id = getattr(snapshot, spec.id_attribute)
+            raise SnapshotConflict(
+                f"{type(snapshot).__name__} already exists: {entity_id}"
+            ) from exc
         return snapshot
 
     def consume_approval(
@@ -489,6 +569,42 @@ class SQLiteControlPlaneStore:
             ):
                 raise FencingConflict("approval grant was consumed concurrently")
             return consumed
+
+    def consume_approval_and_update_integration(
+        self,
+        grant: ApprovalGrant,
+        integration: IntegrationResult,
+        *,
+        expected_integration_revision: int,
+        fencing_token: int,
+    ) -> tuple[ApprovalGrant, IntegrationResult]:
+        """Atomically consume a commit grant and persist its integration result.
+
+        Git itself remains outside SQLite, but this closes the durable half of
+        the commit protocol: a retry can safely reconcile a committed Git tree
+        with either both snapshots or neither snapshot.
+        """
+        with self.transaction():
+            self._assert_fencing_token(fencing_token)
+            grant_row = self._connect().execute(
+                "SELECT payload_json FROM approval_grants WHERE entity_id = ?",
+                (grant.grant_id,),
+            ).fetchone()
+            if grant_row is None:
+                raise KeyError(f"ApprovalGrant not found: {grant.grant_id}")
+            current_grant = _snapshot_from_json(ApprovalGrant, str(grant_row["payload_json"]))
+            if current_grant.revision != grant.revision:
+                raise FencingConflict("approval grant revision changed")
+            consumed = current_grant.consume()
+            if not self._update_snapshot(consumed, expected_revision=current_grant.revision, fencing_token=fencing_token):
+                raise FencingConflict("approval grant was consumed concurrently")
+            if not self._update_snapshot(
+                integration,
+                expected_revision=expected_integration_revision,
+                fencing_token=fencing_token,
+            ):
+                raise FencingConflict("integration result changed concurrently")
+            return consumed, integration
 
     def legacy_binding(self, project_id: str) -> dict[str, Any]:
         with self._lock:
@@ -603,7 +719,7 @@ class SQLiteControlPlaneStore:
         *,
         fencing_token: int | None = None,
     ) -> None:
-        values = self._projection_values(snapshot, fencing_token=fencing_token)
+        values = _projection_values(snapshot, fencing_token=fencing_token)
         columns = tuple(values)
         placeholders = ", ".join("?" for _ in columns)
         self._connect().execute(
@@ -621,7 +737,14 @@ class SQLiteControlPlaneStore:
         extra_where: str | None = None,
         extra_parameters: tuple[Any, ...] = (),
     ) -> bool:
-        values = self._projection_values(snapshot, fencing_token=fencing_token)
+        if expected_revision < 0:
+            raise ValueError("expected_revision must be non-negative")
+        actual_revision = getattr(snapshot, "revision", None)
+        if actual_revision != expected_revision + 1:
+            raise ValueError(
+                "snapshot revision must equal expected_revision + 1"
+            )
+        values = _projection_values(snapshot, fencing_token=fencing_token)
         entity_id = values.pop("entity_id")
         assignments = ", ".join(f"{column} = ?" for column in values)
         where = "entity_id = ? AND revision = ?"
@@ -632,79 +755,6 @@ class SQLiteControlPlaneStore:
             tuple(values.values()) + (entity_id, expected_revision) + extra_parameters,
         )
         return cursor.rowcount == 1
-
-    def _projection_values(
-        self,
-        snapshot: Snapshot,
-        *,
-        fencing_token: int | None,
-    ) -> dict[str, Any]:
-        spec = _ENTITY_SPECS[type(snapshot)]
-        values: dict[str, Any] = {
-            "entity_id": getattr(snapshot, spec.id_attribute),
-            "revision": getattr(snapshot, "revision", 0),
-            "payload_json": _snapshot_json(snapshot),
-        }
-        if isinstance(snapshot, Project):
-            values["repository_id"] = snapshot.repository_id
-        elif isinstance(snapshot, ProjectBinding):
-            values.update(
-                workspace_id=snapshot.workspace_id,
-                project_id=snapshot.project_id,
-                repository_id=snapshot.repository_id,
-                absolute_path=snapshot.absolute_path,
-                status="bound",
-            )
-        elif isinstance(snapshot, Checkout):
-            values.update(
-                repository_id=snapshot.repository_id,
-                project_id=snapshot.project_id,
-                status=snapshot.status.value,
-            )
-        elif isinstance(snapshot, Run):
-            values.update(workspace_id=snapshot.workspace_id, status=snapshot.status.value)
-        elif isinstance(snapshot, TaskContract):
-            values.update(repository_id=snapshot.repository_id, project_id=snapshot.project_id)
-        elif isinstance(snapshot, WorkItem):
-            values.update(
-                run_id=snapshot.run_id,
-                task_contract_id=snapshot.task_contract_id,
-                status=snapshot.status.value,
-            )
-        elif isinstance(snapshot, Attempt):
-            values.update(
-                work_item_id=snapshot.work_item_id,
-                status=snapshot.status.value,
-            )
-            if fencing_token is not None:
-                values["fencing_token"] = fencing_token
-        elif isinstance(snapshot, Lease):
-            if fencing_token is None:
-                raise TypeError("lease lifecycle operations require a fencing token")
-            values.update(
-                work_item_id=snapshot.work_item_id,
-                attempt_id=snapshot.attempt_id,
-                context_bundle_id=snapshot.context_bundle_id,
-                holder=snapshot.holder,
-                status=snapshot.status.value,
-                expires_at=snapshot.expires_at.isoformat(),
-                fencing_token=fencing_token,
-            )
-        elif isinstance(snapshot, Artifact):
-            values["content_hash"] = snapshot.hash
-        elif isinstance(snapshot, Handoff):
-            values.update(attempt_id=snapshot.attempt_id, status=snapshot.status.value)
-        elif isinstance(snapshot, ApprovalRequest):
-            values.update(repository_id=snapshot.repository_id, status="pending")
-        elif isinstance(snapshot, ApprovalGrant):
-            values.update(
-                request_id=snapshot.request_id,
-                repository_id=snapshot.repository_id,
-                status=snapshot.status.value,
-            )
-            if fencing_token is not None:
-                values["fencing_token"] = fencing_token
-        return values
 
     def _assert_fencing_token(self, fencing_token: int | None) -> None:
         row = self._connect().execute(
@@ -792,109 +842,9 @@ class SQLiteControlPlaneStore:
         raise exc
 
 
-def _snapshot_json(snapshot: Snapshot) -> str:
-    return json.dumps(snapshot.to_dict(), sort_keys=True, separators=(",", ":"))
-
-
-def _snapshot_from_json(entity_type: type[SnapshotT], raw_payload: str) -> SnapshotT:
-    payload = json.loads(raw_payload)
-    return _decode_dataclass(entity_type, payload)
-
-
-def _decode_dataclass(entity_type: type[SnapshotT], payload: Mapping[str, Any]) -> SnapshotT:
-    hints = _type_hints(entity_type)
-    kwargs = {
-        item.name: _decode_value(payload[item.name], hints.get(item.name, item.type))
-        for item in fields(entity_type)
-        if item.name in payload
-    }
-    return entity_type(**kwargs)
-
-
-@cache
-def _type_hints(entity_type: type[Snapshot]) -> dict[str, Any]:
-    return get_type_hints(entity_type)
-
-
-def _decode_value(value: Any, annotation: Any) -> Any:
-    if annotation is Any:
-        return value
-    if value is None:
-        return None
-    origin = get_origin(annotation)
-    arguments = get_args(annotation)
-    if origin in (types.UnionType, Union):
-        for candidate in arguments:
-            if candidate is type(None):
-                continue
-            if candidate is datetime:
-                return datetime.fromisoformat(value)
-            if is_dataclass(candidate) and isinstance(value, Mapping):
-                return _decode_dataclass(candidate, value)
-            if isinstance(candidate, type) and issubclass(candidate, StrEnum):
-                try:
-                    return candidate(value)
-                except ValueError:
-                    continue
-            if candidate in (str, int, float, bool) and isinstance(value, candidate):
-                return value
-        return value
-    if annotation is datetime:
-        return datetime.fromisoformat(value)
-    if isinstance(annotation, type) and issubclass(annotation, StrEnum):
-        return annotation(value)
-    if is_dataclass(annotation):
-        return _decode_dataclass(annotation, value)
-    if origin is tuple:
-        item_type = arguments[0] if arguments else Any
-        return tuple(_decode_value(item, item_type) for item in value)
-    if origin in (dict, Mapping):
-        value_type = arguments[1] if len(arguments) > 1 else Any
-        return {str(key): _decode_value(item, value_type) for key, item in value.items()}
-    if origin is list:
-        item_type = arguments[0] if arguments else Any
-        return [_decode_value(item, item_type) for item in value]
-    return value
-
-
-def _portable_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        portable: dict[str, Any] = {}
-        for key, item in value.items():
-            normalized = str(key).lower()
-            compact = normalized.replace("-", "_").replace(" ", "_")
-            if any(
-                marker in compact
-                for marker in (
-                    "token",
-                    "password",
-                    "passwd",
-                    "secret",
-                    "credential",
-                    "api_key",
-                    "apikey",
-                    "authorization",
-                    "private_key",
-                    "access_key",
-                )
-            ) or compact in {"absolute_path", "db_path"}:
-                continue
-            if compact in {"parameters", "metadata", "payload"} and isinstance(item, Mapping):
-                portable[str(key)] = {"redacted": True}
-                continue
-            portable[str(key)] = _portable_value(item)
-        return portable
-    if isinstance(value, list):
-        return [_portable_value(item) for item in value]
-    if isinstance(value, str):
-        is_windows_path = len(value) >= 3 and value[1] == ":" and value[2] in {"/", "\\"}
-        if value.startswith(("/", "file://", "~/", "\\\\")) or is_windows_path:
-            return None
-    return value
-
-
 __all__ = [
     "FencingConflict",
+    "IdempotentCommandInProgress",
     "IdempotencyConflict",
     "LeaseConflict",
     "SnapshotConflict",

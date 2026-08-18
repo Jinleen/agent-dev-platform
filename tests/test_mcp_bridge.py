@@ -1,0 +1,111 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_dev_platform.interfaces.mcp_bridge import MCPBridge
+from agent_dev_platform.interfaces.daemon import _read_pid_start_time
+
+
+class MCPBridgeTests(unittest.TestCase):
+    def test_bridge_forwards_operator_commands_but_blocks_daemon_and_grant_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text("local-token-012345678901234567890123\n", encoding="utf-8")
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text('{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}' % (token, os.getpid(), _read_pid_start_time(os.getpid())), encoding="utf-8")
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            self.assertFalse(bridge.call("daemon_start", {})["ok"])
+            with patch("agent_dev_platform.interfaces.mcp_bridge.request_json", return_value={"ok": True}) as request:
+                self.assertEqual(bridge.call("events", {})["ok"], True)
+                request.assert_called_once()
+            output = io.StringIO()
+            bridge.serve(io.StringIO('{"name":"daemon_stop","arguments":{}}\n'), output)
+            self.assertIn("forbidden_tool", output.getvalue())
+
+    def test_query_actions_use_same_http_shapes_as_cli_and_writes_get_idempotency_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text("local-token-012345678901234567890123\n", encoding="utf-8")
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text('{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}' % (token, os.getpid(), _read_pid_start_time(os.getpid())), encoding="utf-8")
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            with patch("agent_dev_platform.interfaces.mcp_bridge.request_json", return_value={"status": "ok"}) as request:
+                self.assertEqual(bridge.call("run_status", {"run_id": "run_1"}), {"status": "ok"})
+                request.assert_called_once_with(bridge.endpoint, bridge.token, "GET", "/v1/runs/run_1")
+            with patch("agent_dev_platform.interfaces.mcp_bridge.request_json", return_value={"ok": True}) as request:
+                bridge.call("run_pause", {"run_id": "run_1", "revision": 1})
+                payload = request.call_args.args[4]
+                self.assertEqual(payload["action"], "run_pause")
+                self.assertTrue(payload["command_id"])
+
+    def test_capsule_refresh_is_sent_as_idempotent_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text("local-token-012345678901234567890123\n", encoding="utf-8")
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text('{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}' % (token, os.getpid(), _read_pid_start_time(os.getpid())), encoding="utf-8")
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            with patch("agent_dev_platform.interfaces.mcp_bridge.request_json", return_value={"ok": True}) as request:
+                bridge.call("capsule_refresh", {"root": str(root), "project_id": "p"})
+                payload = request.call_args.args[4]
+            self.assertEqual(payload["action"], "capsule_refresh")
+            self.assertTrue(payload["command_id"])
+
+    def test_repeated_write_calls_receive_distinct_command_ids_unless_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text("local-token-012345678901234567890123\n", encoding="utf-8")
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text('{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}' % (token, os.getpid(), _read_pid_start_time(os.getpid())), encoding="utf-8")
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            payloads = []
+            with patch("agent_dev_platform.interfaces.mcp_bridge.request_json", side_effect=lambda *args: payloads.append(args[4]) or {"ok": True}):
+                bridge.call("capsule_refresh", {"root": str(root), "project_id": "p"})
+                bridge.call("capsule_refresh", {"root": str(root), "project_id": "p"})
+                bridge.call("run_pause", {"run_id": "run_1", "revision": 1, "command_id": "retry-1"})
+            self.assertNotEqual(payloads[0]["command_id"], payloads[1]["command_id"])
+            self.assertEqual(payloads[2]["command_id"], "retry-1")
+
+    def test_json_rpc_mcp_initialize_list_and_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text("local-token-012345678901234567890123\n", encoding="utf-8")
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text('{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}' % (token, os.getpid(), _read_pid_start_time(os.getpid())), encoding="utf-8")
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            with patch.object(bridge, "call", side_effect=lambda name, args: {"actions": {"run_status": {}}} if name == "capabilities" else {"status": "ok"}):
+                output = io.StringIO()
+                bridge.serve(io.StringIO(
+                    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
+                    '{"jsonrpc":"2.0","id":2,"method":"notifications/initialized"}\n'
+                    '{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}\n'
+                    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_status","arguments":{"run_id":"run_1"}}}\n'
+                ), output)
+            lines = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual([item["id"] for item in lines], [1, 3, 4])
+            self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "agent-dev-platform")
+            self.assertTrue(any(tool["name"] == "run_status" for tool in lines[1]["result"]["tools"]))
+            self.assertFalse(lines[2]["result"]["isError"])
+
+
+if __name__ == "__main__":
+    unittest.main()

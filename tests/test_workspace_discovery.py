@@ -181,6 +181,15 @@ class WorkspaceDiscoveryTests(unittest.TestCase):
 
             self.assertEqual([item.relative_path for item in result.repositories], ["app"])
 
+    def test_discovery_enforces_depth_and_authorized_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a" / "b" / "c").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "authorized"):
+                WorkspaceDiscovery(root, allowed_root=root / "a")
+            result = WorkspaceDiscovery(root, max_depth=1).discover()
+            self.assertEqual(result.repositories, ())
+
     def test_directory_discovery_keeps_depth_first_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
