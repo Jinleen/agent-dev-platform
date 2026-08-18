@@ -1,16 +1,135 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from agent_dev_platform.control_service import ControlService
+from agent_dev_platform.control_plane.models import Checkout
+from agent_dev_platform.execution.providers.fake import FakeWorkerProvider
 from agent_dev_platform.interfaces.mcp_bridge import MCPBridge
 from agent_dev_platform.interfaces.daemon import _read_pid_start_time
 
 
 class MCPBridgeTests(unittest.TestCase):
+    def test_mcp_can_discover_compile_context_and_start_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp)
+            workspace_root = state_root / "workspace"
+            workspace_root.mkdir()
+            subprocess.run(
+                ["git", "init", "-q", str(workspace_root)], check=True
+            )
+            (workspace_root / "AGENTS.md").write_text(
+                "project instructions\n", encoding="utf-8"
+            )
+            (workspace_root / "pyproject.toml").write_text(
+                "[project]\nname='demo'\nversion='0.1.0'\n", encoding="utf-8"
+            )
+            token = state_root / "token"
+            token.write_text(
+                "local-token-012345678901234567890123\n", encoding="utf-8"
+            )
+            token.chmod(0o600)
+            endpoint = state_root / "endpoint.json"
+            endpoint.write_text(
+                '{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}'
+                % (token, os.getpid(), _read_pid_start_time(os.getpid())),
+                encoding="utf-8",
+            )
+            endpoint.chmod(0o600)
+            service = ControlService.sqlite(
+                state_root / "state.sqlite", "scripts/remote"
+            )
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch-mcp-context")
+            store = service.control_plane_store
+
+            class CheckoutStub:
+                def create(self, repository, **kwargs):
+                    return store.save(Checkout(
+                        repository_id=repository.repository_id,
+                        absolute_path=str(state_root / "checkout"),
+                        base_sha=str(kwargs["confirmed_base_sha"]),
+                        project_id=kwargs["project_id"],
+                        work_item_id=kwargs["work_item_id"],
+                    ))
+
+            service.checkout_manager = CheckoutStub()
+            provider = FakeWorkerProvider(scenarios={})
+            service.provider_resolver = lambda _name: provider
+            bridge = MCPBridge(endpoint)
+
+            def route(_endpoint, _token, method, path, payload=None):
+                if method == "POST" and path == "/v1/commands":
+                    return service.execute_command(payload)
+                raise AssertionError(f"unexpected MCP request: {method} {path}")
+
+            with patch(
+                "agent_dev_platform.interfaces.mcp_bridge.request_json",
+                side_effect=route,
+            ):
+                discovered = bridge.call(
+                    "workspace_discover", {"root": str(workspace_root)}
+                )
+                self.assertTrue(discovered["projects"])
+                registered = bridge.call(
+                    "workspace_register",
+                    {"root": str(workspace_root), "name": "MCP workspace"},
+                )
+                project = registered["projects"][0]
+                repository = registered["repositories"][0]
+                created = bridge.call("run_create", {
+                    "workspace_id": registered["workspace"]["workspace_id"],
+                    "title": "MCP context run",
+                    "contracts": [{
+                        "repository_id": repository["repository_id"],
+                        "project_id": project["project_id"],
+                        "contract_id": "contract-mcp-context",
+                        "base_revision": "base-mcp-context",
+                        "dependencies": [],
+                        "allowed_write_scopes": ["."],
+                        "acceptance_criteria": ["provider starts"],
+                        "output_contract": {"format": "patch"},
+                    }],
+                    "items": [{
+                        "title": "implement",
+                        "task_contract_id": "contract-mcp-context",
+                        "work_item_id": "work-mcp-context",
+                    }],
+                })
+                started = bridge.call("run_start", {
+                    "run_id": created["run_id"], "revision": created["revision"]
+                })
+                capsule = bridge.call("capsule_refresh", {
+                    "root": str(workspace_root), "project_id": project["project_id"]
+                })
+                compiled = bridge.call("context_compile", {
+                    "run_id": started["run_id"],
+                    "work_item_id": "work-mcp-context",
+                    "capsule_id": capsule["capsule"]["capsule_id"],
+                    "capsule_revision": capsule["capsule"]["revision"],
+                })
+                loaded = bridge.call("context_get", {
+                    "run_id": started["run_id"],
+                    "work_item_id": "work-mcp-context",
+                    "context_bundle_id": compiled["reference"]["bundle_id"],
+                    "context_bundle_revision": compiled["reference"]["revision"],
+                })
+                worker = bridge.call("worker_start", {
+                    "run_id": started["run_id"],
+                    "work_item_id": "work-mcp-context",
+                    "source_path": str(workspace_root),
+                    "context_bundle_id": loaded["reference"]["bundle_id"],
+                    "context_bundle_revision": loaded["reference"]["revision"],
+                })
+
+            self.assertEqual(worker["attempt"]["status"], "running")
+            self.assertEqual(worker["provider"]["provider_name"], "fake")
+
     def test_bridge_forwards_operator_commands_but_blocks_daemon_and_grant_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -82,6 +201,33 @@ class MCPBridgeTests(unittest.TestCase):
                 payload = request.call_args.args[4]
             self.assertEqual(payload["action"], "capsule_refresh")
             self.assertTrue(payload["command_id"])
+
+    def test_context_compile_is_a_write_and_context_get_is_a_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text("local-token-012345678901234567890123\n", encoding="utf-8")
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text('{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}' % (token, os.getpid(), _read_pid_start_time(os.getpid())), encoding="utf-8")
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            with patch(
+                "agent_dev_platform.interfaces.mcp_bridge.request_json",
+                return_value={"ok": True},
+            ) as request:
+                bridge.call("context_compile", {
+                    "run_id": "run", "work_item_id": "work",
+                    "capsule_id": "capsule", "capsule_revision": "1",
+                })
+                bridge.call("context_get", {
+                    "run_id": "run", "work_item_id": "work",
+                    "context_bundle_id": "bundle", "context_bundle_revision": 1,
+                })
+
+            payloads = [call.args[4] for call in request.call_args_list]
+            self.assertTrue(payloads[0]["command_id"])
+            self.assertNotIn("command_id", payloads[1])
 
     def test_repeated_write_calls_receive_distinct_command_ids_unless_explicit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

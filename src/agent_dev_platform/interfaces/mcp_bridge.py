@@ -17,10 +17,11 @@ from typing import Any, TextIO
 from .cli import read_token, validate_endpoint, request_json
 from .daemon import DaemonEndpoint
 from agent_dev_platform.config import load_settings
+from agent_dev_platform.control_service import ControlService
 
 
 class MCPBridge:
-    READ_ACTIONS = frozenset({"events", "run_status", "workspace_discover", "workspace_export", "run_items", "artifacts", "handoffs", "dag", "blockers", "resource_audit", "experiment_environment"})
+    READ_ACTIONS = ControlService.READ_ACTIONS
     def __init__(self, endpoint_path: str | Path | None = None) -> None:
         endpoint_path = endpoint_path or load_settings().endpoint_path
         self.endpoint = validate_endpoint(DaemonEndpoint.from_path(Path(endpoint_path).expanduser()))

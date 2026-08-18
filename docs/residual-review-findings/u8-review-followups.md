@@ -108,11 +108,12 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-012：Agent 无法通过公共接口编译 canonical ContextBundle
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/control_service.py:856`
 - **影响：** `worker_start` 要求已持久化 bundle，但 CLI/MCP 没有 `context_compile` 或 `context_get`，Plugin Agent 无法独立完成主要执行链路。
 - **修复方向：** 增加服务端 canonical 编译和读取动作，验证 Project Capsule、TaskContract、InstructionManifest、Artifact provenance 和 revision。
 - **回归要求：** 增加从 Workspace discovery 到 context compile 再到 `worker_start` 的 MCP 端到端测试，并覆盖依赖漂移。
+- **收敛证据：** `context_compile` 现在只接受 Run、WorkItem、Project Capsule 和 Artifact 的身份引用，服务端从 SQLite 权威快照重建 Capsule，并验证 Workspace/Project/Repository 唯一绑定、TaskContract、Capsule revision/digest、Artifact hash/base/dependency/producer provenance 后持久化 canonical `ContextBundle`；`context_get` 会重新执行相同执行前 provenance 校验。CLI 与 MCP 已公开 write/read 动作，`tests.test_mcp_bridge` 覆盖 discovery/register、capsule refresh、context compile/get 到 `worker_start` 的完整链路，`tests.test_control_service` 覆盖 Capsule、Artifact hash、未声明依赖和 caller-authored policy 漂移拒绝。
 
 ### P2 延期候选
 
@@ -139,6 +140,14 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 - **影响：** `Checkout.work_item_id` 尚未投影到 normalized column；启动失败恢复按 WorkItem 清理 Checkout 时会全表读取并反序列化，长期运行后放大重试延迟。
 - **修复方向：** 在下一版 schema migration 为 `checkouts` 增加 `work_item_id` 列与索引，回填现有 payload，并加入 `FILTER_COLUMNS_BY_TYPE` 和 projection writes。
 - **接受延期条件：** 仅允许当前小规模本地 dogfood；正式端到端部署演练前必须修复，并验证旧数据库升级、查询计划与回滚恢复。
+
+#### CR-U8-014：Canonical context provenance 校验存在 N+1 查询
+
+- **状态：** open
+- **位置：** `src/agent_dev_platform/control_service.py:776`
+- **影响：** `context_get`/`worker_start` 需要读取同一 Project 的全部 Capsule revision，并按 Artifact、producer Attempt 逐条查询；大量历史 Capsule 或依赖 Artifact 会线性放大启动延迟。
+- **修复方向：** 让 `ContextBundle` 持久化 `capsule_id`，为 Capsule identity 增加复合唯一查询；为 Artifact/Attempt 提供有界 `get_many`，限制单个 bundle 的 Artifact 引用数量，并为已持久化输入提供不重复 INSERT 的 compiler 路径。
+- **接受延期条件：** 当前仅允许有界小规模 dogfood；正式部署演练前必须加入引用数量限制和规模测试，schema 变更可与 CR-U8-013 合并验证。
 
 ### 未升级为正式 finding 的验证项
 

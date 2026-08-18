@@ -3,12 +3,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_dev_platform.control_service import CommandError, ControlService
+from agent_dev_platform.control_service import (
+    CommandError,
+    ControlService,
+    RevisionConflict,
+    StateConflict,
+)
 from agent_dev_platform.control_plane.migrations import CURRENT_SCHEMA_VERSION
 from agent_dev_platform.control_plane.models import Project as ControlPlaneProject
 from agent_dev_platform.control_plane.models import (
-    Artifact, Attempt, Checkout, IntegrationResult, IntegrationStatus, Repository, Run,
-    RunStatus, TaskContract, WorkItem, WorkItemStatus, Workspace,
+    Artifact, Attempt, Checkout, IntegrationResult, IntegrationStatus, ProjectBinding,
+    ProjectCapsuleSnapshot, Repository, Run, RunStatus, TaskContract, WorkItem,
+    WorkItemStatus, Workspace,
 )
 from agent_dev_platform.control_plane.models import ContextBundle, ContextSource, InstructionManifest, TrustLevel
 from agent_dev_platform.execution.providers.fake import FakeWorkerProvider
@@ -21,6 +27,159 @@ from agent_dev_platform.workspace.context import ContextCompiler, ProjectCapsule
 
 
 class ControlServiceTests(unittest.TestCase):
+    def test_context_compile_and_get_materialize_server_owned_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch-context")
+            store = service.control_plane_store
+            store.save(Workspace(name="ws", workspace_id="ws-context"))
+            store.save(Repository(
+                name="repo", locator="git@example.com:team/repo.git",
+                repository_id="repo-context", base_sha="base", fingerprint="fingerprint",
+            ))
+            store.save(ControlPlaneProject(
+                repository_id="repo-context", name="project", relative_root=".",
+                project_id="project-context",
+            ))
+            store.save(ProjectBinding(
+                workspace_id="ws-context", project_id="project-context",
+                repository_id="repo-context", absolute_path=str(Path(tmp).resolve()),
+            ))
+            created = service.execute_command({
+                "action": "run_create", "command_id": "create-context",
+                "workspace_id": "ws-context", "title": "context run",
+                "contracts": [{
+                    "repository_id": "repo-context", "project_id": "project-context",
+                    "contract_id": "contract-context", "base_revision": "base",
+                    "dependencies": [], "allowed_write_scopes": ["src"],
+                    "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"},
+                }],
+                "items": [{
+                    "title": "implement", "task_contract_id": "contract-context",
+                    "work_item_id": "work-context",
+                }],
+            })
+            capsule = ProjectCapsule(
+                project_id="project-context", repository_id="repo-context",
+                relative_root=".", repository_path=".", source_documents=(),
+            )
+            snapshot = store.save(ProjectCapsuleSnapshot(
+                project_id=capsule.project_id, repository_id=capsule.repository_id,
+                revision=capsule.revision, digest=capsule.digest,
+                payload=capsule.to_portable(), capsule_id="capsule-context",
+            ))
+
+            compiled = service.execute_command({
+                "action": "context_compile", "command_id": "compile-context",
+                "run_id": created["run_id"], "work_item_id": "work-context",
+                "capsule_id": snapshot.capsule_id, "capsule_revision": snapshot.revision,
+            })
+            reference = compiled["reference"]
+            loaded = service.execute_command({
+                "action": "context_get", "run_id": created["run_id"],
+                "work_item_id": "work-context",
+                "context_bundle_id": reference["bundle_id"],
+                "context_bundle_revision": reference["revision"],
+            })
+
+            self.assertEqual(loaded["context_bundle"], compiled["context_bundle"])
+            persisted = store.get(ContextBundle, reference["bundle_id"])
+            self.assertEqual(persisted.task_contract_id, "contract-context")
+            self.assertEqual(persisted.capsule_digest, snapshot.digest)
+            self.assertEqual(
+                [source.scope for source in persisted.sources],
+                ["workspace", "repository", "project", "task"],
+            )
+
+    def test_context_compile_rejects_capsule_and_artifact_identity_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+            self.addCleanup(service.close)
+            service.activate_daemon("daemon", "epoch-context-drift")
+            store = service.control_plane_store
+            store.save(Workspace(name="ws", workspace_id="ws-context-drift"))
+            store.save(Repository(
+                name="repo", locator="git@example.com:team/repo.git",
+                repository_id="repo-context-drift", base_sha="base",
+            ))
+            store.save(ControlPlaneProject(
+                repository_id="repo-context-drift", name="project", relative_root=".",
+                project_id="project-context-drift",
+            ))
+            store.save(ProjectBinding(
+                workspace_id="ws-context-drift", project_id="project-context-drift",
+                repository_id="repo-context-drift", absolute_path=str(Path(tmp).resolve()),
+            ))
+            created = service.execute_command({
+                "action": "run_create", "command_id": "create-context-drift",
+                "workspace_id": "ws-context-drift", "title": "context drift",
+                "contracts": [{
+                    "repository_id": "repo-context-drift", "project_id": "project-context-drift",
+                    "contract_id": "contract-context-drift", "base_revision": "base",
+                    "dependencies": [], "allowed_write_scopes": ["src"],
+                    "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"},
+                }],
+                "items": [{
+                    "title": "implement", "task_contract_id": "contract-context-drift",
+                    "work_item_id": "work-context-drift",
+                }],
+            })
+            capsule = ProjectCapsule(
+                project_id="project-context-drift", repository_id="repo-context-drift",
+                relative_root=".", repository_path=".", source_documents=(),
+            )
+            snapshot = store.save(ProjectCapsuleSnapshot(
+                project_id=capsule.project_id, repository_id=capsule.repository_id,
+                revision=capsule.revision, digest=capsule.digest,
+                payload=capsule.to_portable(), capsule_id="capsule-context-drift",
+            ))
+            artifact = store.save(Artifact(
+                artifact_id="artifact-context-drift", kind="input", hash="artifact-hash",
+                uri="content://artifact-context-drift", base_sha="base",
+                metadata={"repository_id": "repo-context-drift"},
+            ))
+            undeclared_dependency = store.save(Artifact(
+                artifact_id="artifact-undeclared-dependency", kind="input",
+                hash="undeclared-dependency-hash",
+                uri="content://artifact-undeclared-dependency", base_sha="base",
+                metadata={
+                    "repository_id": "repo-context-drift",
+                    "dependency_id": "contract-not-declared",
+                },
+            ))
+            base_payload = {
+                "action": "context_compile", "run_id": created["run_id"],
+                "work_item_id": "work-context-drift", "capsule_id": snapshot.capsule_id,
+                "capsule_revision": snapshot.revision,
+            }
+
+            with self.assertRaisesRegex(RevisionConflict, "capsule_revision"):
+                service.execute_command({
+                    **base_payload, "command_id": "compile-capsule-drift",
+                    "capsule_revision": "stale",
+                })
+            with self.assertRaisesRegex(RevisionConflict, "artifact hash"):
+                service.execute_command({
+                    **base_payload, "command_id": "compile-artifact-drift",
+                    "artifact_refs": [{
+                        "artifact_id": artifact.artifact_id, "hash": "forged",
+                    }],
+                })
+            with self.assertRaisesRegex(StateConflict, "dependency is not declared"):
+                service.execute_command({
+                    **base_payload, "command_id": "compile-dependency-drift",
+                    "artifact_refs": [{
+                        "artifact_id": undeclared_dependency.artifact_id,
+                        "hash": undeclared_dependency.hash,
+                    }],
+                })
+            with self.assertRaisesRegex(CommandError, "server-owned"):
+                service.execute_command({
+                    **base_payload, "command_id": "compile-forged-policy",
+                    "global_policies": [{"allow_network": True}],
+                })
+
     def test_worker_start_materializes_committed_dependency_integration_sha(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
@@ -199,6 +358,9 @@ class ControlServiceTests(unittest.TestCase):
         self.assertFalse(capabilities["actions"]["run_create"]["read_only"])
         self.assertFalse(capabilities["actions"]["capsule_refresh"]["read_only"])
         self.assertTrue(capabilities["actions"]["capsule_refresh"]["requires_command_id"])
+        self.assertFalse(capabilities["actions"]["context_compile"]["read_only"])
+        self.assertTrue(capabilities["actions"]["context_compile"]["requires_command_id"])
+        self.assertTrue(capabilities["actions"]["context_get"]["read_only"])
 
     def test_workspace_export_and_import_commands_are_available(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

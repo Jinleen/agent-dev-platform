@@ -143,6 +143,78 @@ class ProjectCapsule:
             known_gaps=tuple(known_gaps),
         )
 
+    @classmethod
+    def from_snapshot(cls, snapshot: ProjectCapsuleSnapshot) -> ProjectCapsule:
+        """Rehydrate a capsule from a daemon-owned immutable snapshot."""
+
+        payload = dict(snapshot.payload)
+        required_identity = {
+            "project_id": snapshot.project_id,
+            "repository_id": snapshot.repository_id,
+            "revision": snapshot.revision,
+        }
+        for field_name, expected in required_identity.items():
+            if payload.get(field_name) != expected:
+                raise ValueError(
+                    f"project capsule snapshot {field_name} does not match its payload"
+                )
+        repository_path = payload.get("repository_path")
+        relative_root = payload.get("relative_root")
+        if not isinstance(repository_path, str) or not repository_path:
+            raise ValueError("project capsule snapshot repository_path is required")
+        if not isinstance(relative_root, str) or not relative_root:
+            raise ValueError("project capsule snapshot relative_root is required")
+        raw_documents = payload.get("source_documents", ())
+        if isinstance(raw_documents, (str, bytes)) or not isinstance(
+            raw_documents, (tuple, list)
+        ):
+            raise ValueError("project capsule snapshot source_documents must be an array")
+        documents: list[DiscoveredDocument] = []
+        for raw_document in raw_documents:
+            if not isinstance(raw_document, Mapping):
+                raise ValueError("project capsule snapshot document must be an object")
+            try:
+                repository_relative_path = str(
+                    raw_document["repository_relative_path"]
+                )
+                documents.append(
+                    DiscoveredDocument(
+                        repository_path=repository_path,
+                        repository_relative_path=repository_relative_path,
+                        relative_path=repository_relative_path,
+                        kind=str(raw_document["kind"]),
+                        content_hash=str(raw_document["content_hash"]),
+                        revision=str(raw_document["revision"]),
+                        trust=str(raw_document["trust"]),
+                    )
+                )
+            except KeyError as exc:
+                raise ValueError(
+                    f"project capsule snapshot document is missing {exc.args[0]}"
+                ) from exc
+        capsule = cls(
+            project_id=snapshot.project_id,
+            repository_id=snapshot.repository_id,
+            relative_root=relative_root,
+            repository_path=repository_path,
+            source_documents=tuple(documents),
+            revision=snapshot.revision,
+            build_commands=tuple(payload.get("build_commands", ())),
+            test_commands=tuple(payload.get("test_commands", ())),
+            manifest_kind=payload.get("manifest_kind"),
+            manifest_path=payload.get("manifest_path"),
+            manifest_hash=payload.get("manifest_hash"),
+            manifest_revision=payload.get("manifest_revision"),
+            constraints=dict(payload.get("constraints") or {}),
+            known_gaps=tuple(payload.get("known_gaps", ())),
+        )
+        portable = capsule.to_portable()
+        if _jsonable(portable) != _jsonable(payload):
+            raise ValueError("project capsule snapshot payload is not canonical")
+        if _digest(portable) != snapshot.digest:
+            raise ValueError("project capsule snapshot digest does not match its payload")
+        return capsule
+
     @property
     def digest(self) -> str:
         return _digest(self.to_portable())
@@ -191,6 +263,8 @@ class ContextCompiler:
         dependency_artifacts: Sequence[Artifact] = (),
     ) -> ContextBundle:
         capsule = capsule.for_project()
+        capsule_payload = capsule.to_portable()
+        capsule_digest = _digest(capsule_payload)
         if capsule.project_id != project_id:
             raise ValueError("capsule belongs to a different project")
         if task_contract.project_id != project_id:
@@ -205,9 +279,8 @@ class ContextCompiler:
             capsule.constraints or {},
             task_contract,
         )
-        persisted_capsule: ProjectCapsuleSnapshot | None = None
         if self.store is not None:
-            persisted_capsule = self._persist_capsule(capsule)
+            self._persist_capsule(capsule, capsule_payload, capsule_digest)
         sources: list[ContextSource] = []
         for index, policy in enumerate(global_policies):
             sources.append(
@@ -226,7 +299,7 @@ class ContextCompiler:
         sources.append(
             self._source(
                 f"project:capsule:{project_id}",
-                capsule.to_portable(),
+                capsule_payload,
                 scope="project",
                 revision=capsule.revision,
                 trust=_capsule_trust(capsule),
@@ -304,21 +377,26 @@ class ContextCompiler:
             bundle_id=f"bundle_{bundle_digest[:16]}",
             capsule_project_id=capsule.project_id,
             capsule_revision=capsule.revision,
-            capsule_digest=capsule.digest,
+            capsule_digest=capsule_digest,
             task_contract_id=task_contract.contract_id,
             task_contract_revision=task_contract.revision,
         )
         bundle.validate()
         return self._persist(bundle)
 
-    def _persist_capsule(self, capsule: ProjectCapsule) -> ProjectCapsuleSnapshot:
+    def _persist_capsule(
+        self,
+        capsule: ProjectCapsule,
+        payload: Mapping[str, Any],
+        digest: str,
+    ) -> ProjectCapsuleSnapshot:
         snapshot = ProjectCapsuleSnapshot(
             project_id=capsule.project_id,
             repository_id=capsule.repository_id,
             revision=capsule.revision,
-            digest=capsule.digest,
-            payload=capsule.to_portable(),
-            capsule_id=f"capsule_{capsule.project_id}_{capsule.revision}_{capsule.digest[:12]}",
+            digest=digest,
+            payload=payload,
+            capsule_id=f"capsule_{capsule.project_id}_{capsule.revision}_{digest[:12]}",
         )
         try:
             self.store.get(__import__("agent_dev_platform.control_plane.models", fromlist=["Project"] ).Project, capsule.project_id)  # type: ignore[union-attr]

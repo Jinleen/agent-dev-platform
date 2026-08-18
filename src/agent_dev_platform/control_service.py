@@ -27,8 +27,8 @@ from agent_dev_platform.control_plane.coordinator import (
 from agent_dev_platform.control_plane.scheduler import Scheduler
 from agent_dev_platform.control_plane.models import (
     Attempt, AttemptStatus, Artifact, Checkout, ContextBundle, ContextSource, Event,
-    InstructionManifest, ProviderExecutionIdentity, Run, TaskContract, WorkItem,
-    WorkItemStatus, Workspace,
+    InstructionManifest, ProjectBinding, ProjectCapsuleSnapshot,
+    ProviderExecutionIdentity, Run, TaskContract, WorkItem, WorkItemStatus, Workspace,
 )
 from agent_dev_platform.workspace.discovery import WorkspaceDiscovery
 from agent_dev_platform.workspace.registry import WorkspaceRegistry
@@ -83,10 +83,10 @@ class ControlService:
     provider_max_runtime_seconds: float = 3600.0
     artifact_store: Any = None
 
-    READ_ACTIONS: ClassVar[frozenset[str]] = frozenset({"health", "capabilities", "events", "run_status", "workspace_discover", "workspace_export", "run_items", "artifacts", "handoffs", "dag", "blockers", "resource_audit", "experiment_environment"})
+    READ_ACTIONS: ClassVar[frozenset[str]] = frozenset({"health", "capabilities", "events", "run_status", "workspace_discover", "workspace_export", "context_get", "run_items", "artifacts", "handoffs", "dag", "blockers", "resource_audit", "experiment_environment"})
     MUTATING_ACTIONS: ClassVar[frozenset[str]] = frozenset({
         "workspace_register", "run_create", "run_start", "run_pause", "run_resume",
-        "run_cancel", "run_freeze", "run_stage_complete", "work_item_retry", "approval_request", "workspace_rebind", "workspace_import", "capsule_refresh", "worker_start", "experiment_record", "learning_create", "learning_approve", "learning_materialize",
+        "run_cancel", "run_freeze", "run_stage_complete", "work_item_retry", "approval_request", "workspace_rebind", "workspace_import", "capsule_refresh", "context_compile", "worker_start", "experiment_record", "learning_create", "learning_approve", "learning_materialize",
     })
     CACHEABLE_READ_ACTIONS: ClassVar[frozenset[str]] = frozenset({"health", "events"})
 
@@ -331,7 +331,7 @@ class ControlService:
         return self.execute_command(dict(payload))
 
     @staticmethod
-    def _required(payload: dict[str, Any], key: str) -> Any:
+    def _required(payload: Mapping[str, Any], key: str) -> Any:
         if key not in payload or payload[key] is None or (isinstance(payload[key], str) and not payload[key].strip()):
             raise CommandError(f"missing field: {key}")
         return payload[key]
@@ -568,7 +568,6 @@ class ControlService:
             return updated.to_dict()
         if action == "capsule_refresh":
             from agent_dev_platform.workspace.context import ProjectCapsule
-            from agent_dev_platform.control_plane.models import ProjectCapsuleSnapshot
             discovery = WorkspaceDiscovery(str(self._required(payload, "root")), **(self.discovery_options or {})).discover()
             project_id = str(self._required(payload, "project_id"))
             project = store.get(__import__("agent_dev_platform.control_plane.models", fromlist=["Project"]).Project, project_id)
@@ -590,6 +589,10 @@ class ControlService:
             except KeyError:
                 persisted = store.save(snapshot)
             return {"capsule": persisted.to_dict(), "portable": capsule.to_portable()}
+        if action == "context_compile":
+            return self._compile_context(payload)
+        if action == "context_get":
+            return self._get_context(payload)
         if action == "worker_start":
             return self._start_worker(payload)
         if action == "experiment_environment":
@@ -770,7 +773,6 @@ class ControlService:
             raise StateConflict("context bundle capsule is not bound to the current project")
         if not bundle.capsule_revision or not bundle.capsule_digest:
             raise StateConflict("context bundle capsule provenance is incomplete")
-        from agent_dev_platform.control_plane.models import ProjectCapsuleSnapshot
         capsules = store.query(ProjectCapsuleSnapshot, filters={"project_id": contract.project_id})
         if not any(
             capsule.project_id == contract.project_id
@@ -793,18 +795,189 @@ class ControlService:
                 raise StateConflict("context bundle artifact provenance is not persisted") from exc
             if persisted_artifact != artifact:
                 raise StateConflict("context bundle artifact provenance drifted")
-            if artifact.base_sha and artifact.base_sha != contract.base_revision and contract.base_revision:
-                raise StateConflict("context bundle artifact base does not match task contract")
+            self._validate_artifact_provenance(artifact, contract)
         bundle.validate()
         return bundle
+
+    def _context_contract(
+        self, payload: Mapping[str, Any]
+    ) -> tuple[Run, WorkItem, TaskContract]:
+        store = self.control_plane_store
+        assert store is not None
+        run_id = str(self._required(payload, "run_id"))
+        work_item_id = str(self._required(payload, "work_item_id"))
+        try:
+            run = store.get(Run, run_id)
+            item = store.get(WorkItem, work_item_id)
+            contract = store.get(TaskContract, item.task_contract_id)
+        except KeyError as exc:
+            raise CommandNotFound(str(exc)) from exc
+        if item.run_id != run.run_id:
+            raise StateConflict("work item does not belong to run")
+        bindings = store.query_page(  # type: ignore[attr-defined]
+            ProjectBinding,
+            page_size=1,
+            filters={
+                "workspace_id": run.workspace_id,
+                "project_id": contract.project_id,
+                "repository_id": contract.repository_id,
+            },
+        )
+        if len(bindings) != 1:
+            raise StateConflict(
+                "task contract project is not uniquely bound to the run workspace"
+            )
+        return run, item, contract
+
+    def _compile_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from agent_dev_platform.workspace.context import ContextCompiler, ProjectCapsule
+
+        store = self.control_plane_store
+        assert store is not None
+        self._reject_server_owned_fields(
+            payload,
+            {
+                "global_policies",
+                "workspace_contract",
+                "repository_constraints",
+                "capsule",
+                "task_contract",
+                "dependency_artifacts",
+                "sources",
+                "instruction_manifest",
+            },
+            "context compile",
+        )
+        run, _, contract = self._context_contract(payload)
+        capsule_id = str(self._required(payload, "capsule_id"))
+        try:
+            snapshot = store.get(ProjectCapsuleSnapshot, capsule_id)
+        except KeyError as exc:
+            raise CommandNotFound(f"ProjectCapsuleSnapshot not found: {capsule_id}") from exc
+        if "capsule_revision" not in payload:
+            raise CommandError("capsule_revision is required")
+        if str(payload["capsule_revision"]) != snapshot.revision:
+            raise RevisionConflict(
+                f"capsule_revision is {snapshot.revision}, expected {payload['capsule_revision']}"
+            )
+        if (
+            snapshot.project_id != contract.project_id
+            or snapshot.repository_id != contract.repository_id
+        ):
+            raise StateConflict("project capsule does not belong to the task contract")
+        try:
+            workspace = store.get(Workspace, run.workspace_id)
+        except KeyError as exc:
+            raise CommandNotFound(str(exc)) from exc
+        artifacts = self._canonical_artifact_refs(
+            payload.get("artifact_refs", ()), contract
+        )
+        try:
+            capsule = ProjectCapsule.from_snapshot(snapshot)
+            bundle = ContextCompiler(store).compile(
+                project_id=contract.project_id,
+                global_policies=(),
+                workspace_contract={
+                    "workspace_id": workspace.workspace_id,
+                    "workspace_revision": workspace.revision,
+                    "project_id": contract.project_id,
+                    "repository_id": contract.repository_id,
+                },
+                repository_constraints={
+                    "repository_id": contract.repository_id,
+                    "allowed_write_scopes": contract.allowed_write_scopes,
+                },
+                capsule=capsule,
+                task_contract=contract,
+                dependency_artifacts=artifacts,
+            )
+        except ValueError as exc:
+            raise StateConflict(f"canonical context inputs are invalid: {exc}") from exc
+        return {
+            "context_bundle": bundle.to_dict(),
+            "reference": {"bundle_id": bundle.bundle_id, "revision": bundle.revision},
+        }
+
+    def _get_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        _, _, contract = self._context_contract(payload)
+        bundle = self._load_canonical_context_bundle(payload, contract)
+        return {
+            "context_bundle": bundle.to_dict(),
+            "reference": {"bundle_id": bundle.bundle_id, "revision": bundle.revision},
+        }
+
+    def _canonical_artifact_refs(
+        self, raw_refs: Any, contract: TaskContract
+    ) -> tuple[Artifact, ...]:
+        store = self.control_plane_store
+        assert store is not None
+        if isinstance(raw_refs, (str, bytes)) or not isinstance(
+            raw_refs, (tuple, list)
+        ):
+            raise CommandError("artifact_refs must be an array")
+        artifacts: list[Artifact] = []
+        seen: set[str] = set()
+        for raw_ref in raw_refs:
+            if not isinstance(raw_ref, Mapping):
+                raise CommandError("artifact reference must be an object")
+            unexpected = set(raw_ref) - {"artifact_id", "hash"}
+            if unexpected:
+                raise CommandError(
+                    "artifact reference accepts only artifact_id and hash"
+                )
+            artifact_id = str(self._required(raw_ref, "artifact_id"))
+            expected_hash = str(self._required(raw_ref, "hash"))
+            if artifact_id in seen:
+                raise CommandError("artifact_refs contains a duplicate artifact_id")
+            seen.add(artifact_id)
+            try:
+                artifact = store.get(Artifact, artifact_id)
+            except KeyError as exc:
+                raise CommandNotFound(f"Artifact not found: {artifact_id}") from exc
+            if artifact.hash != expected_hash:
+                raise RevisionConflict(
+                    f"artifact hash is {artifact.hash}, expected {expected_hash}"
+                )
+            self._validate_artifact_provenance(artifact, contract)
+            artifacts.append(artifact)
+        return tuple(artifacts)
+
+    def _validate_artifact_provenance(
+        self, artifact: Artifact, contract: TaskContract
+    ) -> None:
+        store = self.control_plane_store
+        assert store is not None
+        if (
+            contract.base_revision
+            and artifact.base_sha
+            and artifact.base_sha != contract.base_revision
+        ):
+            raise StateConflict("artifact base does not match task contract")
+        repository_id = artifact.metadata.get("repository_id")
+        if repository_id is not None and repository_id != contract.repository_id:
+            raise StateConflict("artifact belongs to a different repository")
+        dependency_id = artifact.metadata.get("dependency_id")
+        if dependency_id is not None and dependency_id not in contract.dependencies:
+            raise StateConflict("artifact dependency is not declared by task contract")
+        if not artifact.producer_attempt_id:
+            return
+        try:
+            attempt = store.get(Attempt, artifact.producer_attempt_id)
+        except KeyError as exc:
+            raise StateConflict("artifact producer attempt is not persisted") from exc
+        if (
+            attempt.status != AttemptStatus.OUTPUT_ACCEPTED
+            or artifact not in attempt.output_artifacts
+        ):
+            raise StateConflict("artifact producer provenance is not accepted")
 
     def _start_worker(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self.coordinator is None or self.checkout_manager is None or self.provider_resolver is None:
             raise CommandError("worker execution is not configured on this daemon")
-        run_id = str(self._required(dict(payload), "run_id"))
-        work_item_id = str(self._required(dict(payload), "work_item_id"))
+        run_id = str(self._required(payload, "run_id"))
+        work_item_id = str(self._required(payload, "work_item_id"))
         provider_name = str(payload.get("provider", "codex-app-server"))
-        source_path = str(self._required(dict(payload), "source_path"))
+        source_path = str(self._required(payload, "source_path"))
         run = self.control_plane_store.get(Run, run_id)  # type: ignore[union-attr]
         if run.status.value != "running":
             raise StateConflict("worker_start requires a running run")

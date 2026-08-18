@@ -92,6 +92,33 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["action"], "run_start")
         self.assertTrue(payload["command_id"])
 
+    def test_context_commands_use_write_and_read_idempotency_contracts(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 1,
+            pid_start_time="1",
+        )
+        with patch.object(cli, "_endpoint", return_value=endpoint), patch.object(
+            cli, "read_token", return_value="token"
+        ), patch.object(
+            cli,
+            "request_json",
+            return_value={"ok": True},
+        ) as request, patch("builtins.print"):
+            self.assertEqual(cli.main([
+                "context-compile", "--payload",
+                '{"run_id":"run","work_item_id":"work","capsule_id":"capsule","capsule_revision":"1"}',
+            ]), 0)
+            self.assertEqual(cli.main([
+                "context-get", "--payload",
+                '{"run_id":"run","work_item_id":"work","context_bundle_id":"bundle","context_bundle_revision":1}',
+            ]), 0)
+
+        payloads = [call.args[4] for call in request.call_args_list]
+        self.assertEqual(payloads[0]["action"], "context_compile")
+        self.assertIn("command_id", payloads[0])
+        self.assertEqual(payloads[1]["action"], "context_get")
+        self.assertNotIn("command_id", payloads[1])
+
 
 if __name__ == "__main__":
     unittest.main()

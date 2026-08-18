@@ -78,6 +78,25 @@ class ContextCompilerTests(unittest.TestCase):
         self.assertEqual(len(capsules), 1)
         self.assertEqual(capsules[0].digest, bundle.capsule_digest)
 
+    def test_capsule_rehydrates_only_from_matching_persisted_snapshot(self) -> None:
+        capsule = self._capsule()
+        snapshot = ProjectCapsuleSnapshot(
+            project_id=capsule.project_id,
+            repository_id=capsule.repository_id,
+            revision=capsule.revision,
+            digest=capsule.digest,
+            payload=capsule.to_portable(),
+            capsule_id="capsule-qml",
+        )
+
+        restored = ProjectCapsule.from_snapshot(snapshot)
+
+        self.assertEqual(restored.to_portable(), capsule.to_portable())
+        self.assertEqual(restored.digest, snapshot.digest)
+
+        with self.assertRaisesRegex(ValueError, "digest"):
+            ProjectCapsule.from_snapshot(replace(snapshot, digest="forged"))
+
     def test_project_capsule_requires_repository_provenance(self) -> None:
         with self.assertRaisesRegex(ValueError, "repository_path"):
             ProjectCapsule(

@@ -21,7 +21,7 @@ from agent_dev_platform.config import load_settings
 from agent_dev_platform.control_service import ControlService
 from agent_dev_platform.execution.approvals import ApprovalService
 
-READ_COMMANDS = frozenset({"capabilities", "events", "run_status", "workspace_discover", "run_items", "artifacts", "handoffs", "dag", "blockers", "resource_audit", "experiment_environment"})
+READ_COMMANDS = ControlService.READ_ACTIONS
 
 
 def validate_endpoint(endpoint: DaemonEndpoint) -> DaemonEndpoint:
@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     imported.add_argument("package_file")
     imported.add_argument("--repository-path", action="append", default=[])
     imported.add_argument("--endpoint")
-    for command_name in ("run-create", "run-start", "run-pause", "run-resume", "run-cancel", "work-item-retry", "worker-start"):
+    for command_name in ("run-create", "run-start", "run-pause", "run-resume", "run-cancel", "work-item-retry", "context-compile", "context-get", "worker-start"):
         item = sub.add_parser(command_name)
         item.add_argument("--payload", default="{}")
         item.add_argument("--endpoint")
@@ -289,20 +289,16 @@ def main(argv: list[str] | None = None) -> int:
             pass
         else:
             payload.update(root=args.root, project_id=args.project_id)
-        if args.command not in READ_COMMANDS and args.command != "workspace-export":
+        if payload["action"] not in READ_COMMANDS:
             payload["command_id"] = "cli-" + hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
         result = request_json(endpoint, token, "POST", "/v1/commands", payload)
-    elif args.command in {"run-create", "run-start", "run-pause", "run-resume", "run-cancel", "work-item-retry", "worker-start"}:
-        action_map = {
-            "run-create": "run_create", "run-start": "run_start", "run-pause": "run_pause",
-            "run-resume": "run_resume", "run-cancel": "run_cancel", "work-item-retry": "work_item_retry",
-            "worker-start": "worker_start",
-        }
+    elif args.command in {"run-create", "run-start", "run-pause", "run-resume", "run-cancel", "work-item-retry", "context-compile", "context-get", "worker-start"}:
         payload = json.loads(args.payload)
         if not isinstance(payload, dict):
             raise SystemExit("--payload must be a JSON object")
-        payload["action"] = action_map[args.command]
-        payload.setdefault("command_id", f"cli-{uuid.uuid4().hex}")
+        payload["action"] = args.command.replace("-", "_")
+        if payload["action"] not in READ_COMMANDS:
+            payload.setdefault("command_id", f"cli-{uuid.uuid4().hex}")
         result = request_json(endpoint, token, "POST", "/v1/commands", payload)
     else:
         payload = json.loads(args.payload)
