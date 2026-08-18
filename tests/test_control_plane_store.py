@@ -374,8 +374,14 @@ class ControlPlaneStoreTests(unittest.TestCase):
             ["attempt_id", "entity_id"],
         )
         self.assertEqual(
+            [row[2] for row in connection.execute(
+                "PRAGMA index_info(work_items_run_status_idx)"
+            )],
+            ["run_id", "status", "entity_id"],
+        )
+        self.assertEqual(
             connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0],
-            8,
+            migrations_module.CURRENT_SCHEMA_VERSION,
         )
         connection.close()
 

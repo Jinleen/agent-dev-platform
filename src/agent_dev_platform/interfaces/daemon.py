@@ -239,17 +239,24 @@ class Daemon:
             # needs it to publish completion and release the process lock.
             if not self._stop_complete.wait(timeout=10):
                 raise RuntimeError("daemon stop did not complete before restart")
-        handle = self.lock_path.open("a+", encoding="utf-8")
-        os.fchmod(handle.fileno(), 0o600)
+        handle = None
         try:
+            handle = self.lock_path.open("a+", encoding="utf-8")
+            os.fchmod(handle.fileno(), 0o600)
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            handle.close()
+        except BaseException as exc:
+            if handle is not None:
+                handle.close()
             with self._lifecycle_lock:
                 self._starting = False
                 self._start_owner = None
                 self._start_complete.set()
-            raise DaemonLockError("another daemon already owns the control-plane lock") from exc
+            if isinstance(exc, BlockingIOError):
+                raise DaemonLockError(
+                    "another daemon already owns the control-plane lock"
+                ) from exc
+            raise
+        assert handle is not None
         with self._lifecycle_lock:
             self._lock_handle = handle
         try:
@@ -275,6 +282,8 @@ class Daemon:
                     "max_depth": self.settings.discovery_max_depth,
                     "max_repositories": self.settings.discovery_max_repositories,
                     "max_scan_bytes": self.settings.discovery_max_scan_bytes,
+                    "max_directories": self.settings.discovery_max_directories,
+                    "max_entries": self.settings.discovery_max_entries,
                 },
             )
             self._harden_state_files()
@@ -324,6 +333,7 @@ class Daemon:
                     artifact_store,
                     lock_timeout_seconds=self.settings.integration_lock_timeout_seconds,
                 )
+                self.service.integrator = integrator
                 self._maintenance_integrator = integrator
                 try:
                     integrator.reconcile_commits(fencing_token=self.service.fencing_token or 0)
@@ -357,10 +367,19 @@ class Daemon:
                 instance_id=instance_id, epoch=epoch, pid=os.getpid(),
                 pid_start_time=_read_pid_start_time(os.getpid()),
             )
-            self._atomic_write_json(self.endpoint_path, self.endpoint.to_dict(), mode=0o600)
             if background:
                 self._thread = threading.Thread(target=self._server.serve_forever, name="agent-dev-daemon", daemon=True)
-                self._thread.start()
+                try:
+                    self._thread.start()
+                except BaseException:
+                    # HTTPServer.shutdown waits for serve_forever to enter its
+                    # loop. A Thread.start failure must close the never-served
+                    # socket directly and leave outer cleanup no thread/server
+                    # that could deadlock or be joined before start.
+                    self._thread = None
+                    self._server.server_close()
+                    self._server = None
+                    raise
             else:
                 # ``shutdown`` must be called from another thread according
                 # to HTTPServer's contract.  Keep foreground serving on this
@@ -372,7 +391,16 @@ class Daemon:
                 name="agent-dev-maintenance",
                 daemon=True,
             )
-            self._maintenance_thread.start()
+            try:
+                self._maintenance_thread.start()
+            except BaseException:
+                self._maintenance_thread = None
+                raise
+            # Endpoint publication is the external readiness boundary. Both
+            # the HTTP server and continuous maintenance must be live first.
+            self._atomic_write_json(
+                self.endpoint_path, self.endpoint.to_dict(), mode=0o600
+            )
             with self._lifecycle_lock:
                 self._starting = False
                 self._start_owner = None
@@ -461,7 +489,9 @@ class Daemon:
                     pass
             if integrator is not None:
                 try:
-                    integrator.reconcile_commits(fencing_token=token)
+                    integrator.reconcile_commits(
+                        fencing_token=token, bound_only=True
+                    )
                 except Exception as exc:
                     try:
                         coordinator.store.append_event_fenced(

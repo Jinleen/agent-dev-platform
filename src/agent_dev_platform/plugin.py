@@ -50,6 +50,11 @@ def validate_plugin_bundle(root: str | Path) -> dict[str, Any]:
     required_env_vars = {"AGENT_DEV_DATA_DIR", "AGENT_DEV_ENDPOINT_PATH"}
     if not isinstance(server, dict) or not isinstance(server.get("env_vars"), list) or not required_env_vars.issubset(server["env_vars"]):
         raise PluginBundleError("plugin MCP companion must forward daemon discovery environment")
+    if server.get("command") != "./scripts/launch_agent_dev_mcp" or server.get("cwd") != ".":
+        raise PluginBundleError("plugin MCP companion must use the bundled portable launcher")
+    launcher = base / "scripts" / "launch_agent_dev_mcp"
+    if not launcher.is_file() or launcher.is_symlink() or not launcher.stat().st_mode & 0o111:
+        raise PluginBundleError("plugin MCP launcher is missing or not executable")
     return {"name": manifest["name"], "version": manifest["version"], "skills": [str(path.relative_to(base)) for path in skill_files], "mcp_servers": sorted(companion["mcpServers"])}
 
 

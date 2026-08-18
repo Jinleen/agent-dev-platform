@@ -7,21 +7,124 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import uuid
 import pwd
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .daemon import Daemon, DaemonEndpoint, read_secure_token
 from agent_dev_platform.config import load_settings
+from agent_dev_platform.control_plane.models import ApprovalRequest
 from agent_dev_platform.control_service import ControlService
 from agent_dev_platform.execution.approvals import ApprovalService
 
 READ_COMMANDS = ControlService.READ_ACTIONS
+BACKGROUND_START_TIMEOUT_SECONDS = 10.0
+
+
+def _linux_process_stat(pid: int) -> tuple[str, int, int, str] | None:
+    """Return start identity, parent, process group, and state for one PID."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    closing = raw.rfind(")")
+    if closing < 0:
+        return None
+    fields = raw[closing + 2:].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return fields[19], int(fields[1]), int(fields[2]), fields[0]
+    except (TypeError, ValueError):
+        return None
+
+
+def _descendant_process_groups(root_pid: int) -> dict[int, str]:
+    """Find verified, private process-group leaders below a daemon PID."""
+    processes: dict[int, tuple[str, int, int, str]] = {}
+    try:
+        entries = tuple(Path("/proc").iterdir())
+    except OSError:
+        return {}
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        stat = _linux_process_stat(pid)
+        if stat is not None:
+            processes[pid] = stat
+    groups: dict[int, str] = {}
+    for pid, (start_time, parent_pid, process_group, state) in processes.items():
+        if pid == root_pid or state == "Z" or process_group != pid:
+            continue
+        seen = {pid}
+        ancestor = parent_pid
+        while ancestor not in seen and ancestor in processes:
+            if ancestor == root_pid:
+                groups[pid] = start_time
+                break
+            seen.add(ancestor)
+            ancestor = processes[ancestor][1]
+    return groups
+
+
+def _signal_verified_process_group(
+    process_group: int,
+    start_time: str,
+    signal_number: int,
+) -> None:
+    stat = _linux_process_stat(process_group)
+    if (
+        stat is None
+        or stat[0] != start_time
+        or stat[2] != process_group
+        or stat[3] == "Z"
+    ):
+        return
+    try:
+        os.killpg(process_group, signal_number)
+    except (ProcessLookupError, PermissionError):
+        return
+
+
+def _terminate_background_daemon(
+    process: subprocess.Popen[bytes],
+    *,
+    timeout_seconds: float,
+) -> None:
+    """Bounded shutdown that also reaps independently grouped Providers."""
+    provider_groups = _descendant_process_groups(process.pid)
+    for process_group, start_time in provider_groups.items():
+        _signal_verified_process_group(process_group, start_time, signal.SIGTERM)
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        provider_groups.update(_descendant_process_groups(process.pid))
+    for process_group, start_time in provider_groups.items():
+        _signal_verified_process_group(process_group, start_time, signal.SIGKILL)
+    if process.poll() is None:
+        root_stat = _linux_process_stat(process.pid)
+        if root_stat is not None and root_stat[2] == process.pid:
+            _signal_verified_process_group(
+                process.pid, root_stat[0], signal.SIGKILL
+            )
+        else:
+            process.kill()
+        process.wait(timeout=max(0.1, timeout_seconds))
 
 
 def validate_endpoint(endpoint: DaemonEndpoint) -> DaemonEndpoint:
@@ -64,6 +167,47 @@ def request_json(endpoint: DaemonEndpoint, token: str, method: str, path: str, p
     if not isinstance(value, dict):
         raise RuntimeError("daemon returned a non-object response")
     return value
+
+
+def _wait_for_background_daemon(
+    process: subprocess.Popen[bytes],
+    endpoint_path: Path,
+    diagnostics: Any,
+    *,
+    timeout_seconds: float = BACKGROUND_START_TIMEOUT_SECONDS,
+    shutdown_timeout_seconds: float = 2.0,
+) -> int:
+    """Wait until the spawned daemon publishes an endpoint owned by its PID."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        return_code = process.poll()
+        if return_code is not None:
+            diagnostics.seek(0)
+            detail = diagnostics.read().decode("utf-8", errors="replace").strip()
+            print(detail or f"daemon failed to start (exit status {return_code})", file=sys.stderr)
+            return 1
+        try:
+            endpoint = DaemonEndpoint.from_path(endpoint_path)
+        except (OSError, ValueError):
+            endpoint = None
+        if endpoint is not None and endpoint.pid == process.pid:
+            try:
+                token = read_token(endpoint)
+                health = request_json(endpoint, token, "GET", "/v1/health")
+            except (OSError, ValueError, RuntimeError):
+                health = None
+            if isinstance(health, dict) and health.get("status") == "ok":
+                print(json.dumps(
+                    endpoint.to_dict(), ensure_ascii=False, sort_keys=True
+                ))
+                return 0
+        if time.monotonic() >= deadline:
+            _terminate_background_daemon(
+                process, timeout_seconds=shutdown_timeout_seconds
+            )
+            print("daemon did not publish a ready endpoint before the startup timeout", file=sys.stderr)
+            return 1
+        time.sleep(0.05)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -145,21 +289,41 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "daemon-start":
         if not args.foreground:
-            subprocess.Popen(
-                [sys.executable, "-m", "agent_dev_platform.interfaces.cli", "daemon-start", "--foreground"],
-                start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=dict(os.environ),
-            )
-            return 0
+            settings = load_settings()
+            with tempfile.TemporaryFile(mode="w+b") as diagnostics:
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "agent_dev_platform.interfaces.cli", "daemon-start", "--foreground"],
+                    start_new_session=True,
+                    stdout=diagnostics,
+                    stderr=subprocess.STDOUT,
+                    env=dict(os.environ),
+                )
+                return _wait_for_background_daemon(
+                    process,
+                    Path(settings.endpoint_path),
+                    diagnostics,
+                )
         daemon = Daemon()
-        endpoint = daemon.start(background=True)
-        print(json.dumps(endpoint.to_dict(), ensure_ascii=False, sort_keys=True))
+        stop_requested = threading.Event()
+
+        def request_stop(_signal: int, _frame: Any) -> None:
+            stop_requested.set()
+
+        previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
+        previous_sigint = signal.signal(signal.SIGINT, request_stop)
         try:
-            daemon._thread.join() if daemon._thread else None
-        except KeyboardInterrupt:
-            pass
+            endpoint = daemon.start(background=True)
+            print(json.dumps(endpoint.to_dict(), ensure_ascii=False, sort_keys=True))
+            while (
+                daemon._thread is not None
+                and daemon._thread.is_alive()
+                and not stop_requested.wait(0.2)
+            ):
+                pass
         finally:
             daemon.stop()
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGINT, previous_sigint)
         return 0
     if args.command == "daemon-stop":
         try:
@@ -187,8 +351,6 @@ def main(argv: list[str] | None = None) -> int:
             local_principal = pwd.getpwuid(os.getuid()).pw_name
         except (KeyError, OSError) as exc:  # pragma: no cover - Linux is the supported target.
             raise SystemExit("cannot determine the local operator identity") from exc
-        if input("Type APPROVE to issue this commit grant: ").strip() != "APPROVE":
-            raise SystemExit("approval was not confirmed")
         settings = load_settings()
         lock_path = Path(settings.daemon_lock_path).expanduser().resolve(strict=False)
         data_dir = Path(settings.data_dir).expanduser().resolve(strict=False)
@@ -210,6 +372,21 @@ def main(argv: list[str] | None = None) -> int:
                     raise SystemExit("approval_issue requires request_id")
                 if approved_by not in set(settings.trusted_operators or (local_principal,)):
                     raise SystemExit("current OS user is not a trusted operator")
+                try:
+                    approval_request = service.control_plane_store.get(  # type: ignore[union-attr]
+                        ApprovalRequest, request_id
+                    )
+                except KeyError as exc:
+                    raise SystemExit("approval request was not found") from exc
+                print(json.dumps(
+                    approval_request.to_dict(),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ))
+                if input(
+                    f"Type {request_id} to issue this exact commit grant: "
+                ).strip() != request_id:
+                    raise SystemExit("approval was not confirmed")
                 result = ApprovalService(
                     service.control_plane_store,  # type: ignore[arg-type]
                     trusted_operators=set(settings.trusted_operators or ("operator",)),
@@ -230,15 +407,16 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "run-status":
         result = request_json(endpoint, token, "GET", f"/v1/runs/{args.run_id}")
     elif args.command == "events":
-        if args.page_size is None and args.cursor is None:
-            result = request_json(endpoint, token, "GET", "/v1/events")
-        else:
-            payload = {"action": "events"}
-            if args.page_size is not None:
-                payload["page_size"] = args.page_size
-            if args.cursor is not None:
-                payload["cursor"] = args.cursor
-            result = request_json(endpoint, token, "POST", "/v1/commands", payload)
+        query = urlencode([
+            (name, value)
+            for name, value in (
+                ("page_size", args.page_size), ("cursor", args.cursor)
+            )
+            if value is not None
+        ])
+        result = request_json(
+            endpoint, token, "GET", "/v1/events" + (f"?{query}" if query else "")
+        )
     elif args.command == "run-items":
         # 查询不携带幂等键，避免服务端重放旧列表。
         payload = {"action": "run_items", "run_id": args.run_id}

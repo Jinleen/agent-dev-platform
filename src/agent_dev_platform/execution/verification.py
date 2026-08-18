@@ -7,6 +7,7 @@ import os
 import signal
 import stat
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -14,6 +15,45 @@ from typing import Sequence
 from agent_dev_platform.control_plane.models import Artifact, IntegrationResult, IntegrationStatus, TaskContract
 from agent_dev_platform.execution.artifacts import ArtifactStore
 from agent_dev_platform.remote_runner import ALLOWED_COMMANDS
+
+
+class _BoundedTextTail:
+    """Drain one text pipe while retaining only its final characters."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._chunks: list[str] = []
+        self._length = 0
+        self.error: BaseException | None = None
+
+    def drain(self, stream) -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                self._chunks.append(chunk)
+                self._length += len(chunk)
+                excess = self._length - self.limit
+                while excess > 0 and self._chunks:
+                    first = self._chunks[0]
+                    if len(first) <= excess:
+                        self._chunks.pop(0)
+                        self._length -= len(first)
+                        excess -= len(first)
+                    else:
+                        self._chunks[0] = first[excess:]
+                        self._length -= excess
+                        excess = 0
+        except BaseException as exc:
+            self.error = exc
+        finally:
+            stream.close()
+
+    def value(self) -> str:
+        if self.error is not None:
+            raise self.error
+        return "".join(self._chunks)
 
 
 @dataclass(frozen=True)
@@ -43,6 +83,25 @@ class VerificationResult:
     passed: bool
     evidence: Artifact
     blockers: tuple[str, ...] = ()
+
+
+def verification_evidence_binding(
+    integration: IntegrationResult,
+    contract: TaskContract,
+    *,
+    checkout_id: str | None,
+) -> dict[str, object]:
+    """Return the canonical identity binding for verification evidence."""
+    return {
+        "integration_result_id": integration.integration_result_id,
+        "repository_id": integration.repository_id,
+        "checkout_id": checkout_id or integration.checkout_id,
+        "tree_hash": integration.tree_hash,
+        "source_contract_id": contract.contract_id,
+        "source_attempt_id": integration.source_attempt_id,
+        "contract_revision": contract.revision,
+        "base_sha": integration.base_sha,
+    }
 
 
 class VerificationPipeline:
@@ -81,8 +140,9 @@ class VerificationPipeline:
         if unknown_checks:
             raise ValueError(f"completion check is not allowlisted: {sorted(unknown_checks)!r}")
         records: list[dict[str, object]] = []
-        blockers: list[str] = []
-        for command_id in request.command_ids:
+        blockers = list(self._checkout_state_blockers(request, checkout))
+        command_ids = () if blockers else request.command_ids
+        for command_id in command_ids:
             if command_id not in self.SAFE_COMMANDS:
                 raise ValueError(f"verification command is not allowlisted: {command_id}")
             raw_script = self.scripts_dir / ALLOWED_COMMANDS[command_id]
@@ -100,36 +160,144 @@ class VerificationPipeline:
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                     start_new_session=True,
                 )
+                assert completed.stdout is not None and completed.stderr is not None
+                stdout_tail = _BoundedTextTail(20_000)
+                stderr_tail = _BoundedTextTail(20_000)
+                drain_threads = (
+                    threading.Thread(
+                        target=stdout_tail.drain,
+                        args=(completed.stdout,),
+                        daemon=True,
+                    ),
+                    threading.Thread(
+                        target=stderr_tail.drain,
+                        args=(completed.stderr,),
+                        daemon=True,
+                    ),
+                )
+                for thread in drain_threads:
+                    thread.start()
+                timed_out = False
                 try:
-                    stdout, stderr = completed.communicate(timeout=request.timeout_seconds)
+                    completed.wait(timeout=request.timeout_seconds)
                     returncode = completed.returncode
-                except subprocess.TimeoutExpired as exc:
-                    os.killpg(completed.pid, signal.SIGTERM)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
                     try:
-                        stdout, stderr = completed.communicate(timeout=5)
+                        os.killpg(completed.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        completed.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        os.killpg(completed.pid, signal.SIGKILL)
-                        stdout, stderr = completed.communicate()
+                        try:
+                            os.killpg(completed.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        completed.wait()
                     returncode = None
-                    stderr = f"timeout\n{stderr or ''}"
-                record = {"command_id": command_id, "returncode": returncode, "stdout": (stdout or "")[-20000:], "stderr": (stderr or "")[-20000:]}
-            except subprocess.TimeoutExpired as exc:
-                record = {"command_id": command_id, "returncode": None, "stdout": str(exc.stdout or "")[-20000:], "stderr": "timeout"}
+                for thread in drain_threads:
+                    thread.join()
+                stdout = stdout_tail.value()
+                stderr = stderr_tail.value()
+                if timed_out:
+                    stderr = ("timeout\n" + stderr)[-20_000:]
+                record = {
+                    "command_id": command_id,
+                    "returncode": returncode,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                }
+            except OSError:
+                raise
             records.append(record)
             if record["returncode"] != 0:
                 blockers.append("command_failed")
+            blockers.extend(self._checkout_state_blockers(request, checkout))
+            if any(blocker.startswith("checkout_") for blocker in blockers):
+                break
         if not request.review.passed:
             blockers.append("review_gate")
         if not request.completion_checks:
             blockers.append("missing_completion_checks")
         check_records = self._run_completion_checks(request, checkout, records)
         blockers.extend(item["blocker"] for item in check_records if item.get("blocker"))
-        payload = {"commands": records, "review": list(request.review.findings), "completion_checks": check_records, "blockers": sorted(set(blockers))}
+        binding: dict[str, object] = {}
+        if request.integration is not None and request.contract is not None:
+            binding = verification_evidence_binding(
+                request.integration,
+                request.contract,
+                checkout_id=request.checkout_id,
+            )
+        unique_blockers = tuple(sorted(set(blockers)))
+        payload = {
+            "schema_version": "verification-report/v1",
+            "commands": records,
+            "review": list(request.review.findings),
+            "completion_checks": check_records,
+            "blockers": unique_blockers,
+            "binding": binding,
+        }
         evidence = self.artifacts.put_bytes(
             kind="verification-report", content=json.dumps(payload, sort_keys=True).encode("utf-8"),
-            metadata={"passed": not blockers, "blockers": tuple(sorted(set(blockers)))},
+            metadata={
+                "passed": not blockers,
+                "blockers": unique_blockers,
+                **binding,
+            },
         )
-        return VerificationResult(passed=not blockers, evidence=evidence, blockers=tuple(sorted(set(blockers))))
+        return VerificationResult(
+            passed=not blockers,
+            evidence=evidence,
+            blockers=unique_blockers,
+        )
+
+    @staticmethod
+    def _checkout_state_blockers(
+        request: VerificationRequest,
+        checkout: Path,
+    ) -> tuple[str, ...]:
+        if request.integration is None:
+            return ()
+        try:
+            tree = subprocess.run(
+                ["git", "-C", str(checkout), "write-tree"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if tree.returncode != 0 or not tree.stdout.strip():
+                return ("checkout_tree_unavailable",)
+            blockers: list[str] = []
+            if tree.stdout.strip() != request.integration.tree_hash:
+                blockers.append("checkout_tree_mismatch")
+            tracked = subprocess.run(
+                ["git", "-C", str(checkout), "diff", "--quiet", "--"],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if tracked.returncode == 1:
+                blockers.append("checkout_worktree_dirty")
+            elif tracked.returncode != 0:
+                blockers.append("checkout_tree_unavailable")
+            untracked = subprocess.run(
+                [
+                    "git", "-C", str(checkout), "ls-files", "--others",
+                    "--exclude-standard", "-z",
+                ],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if untracked.returncode != 0:
+                blockers.append("checkout_tree_unavailable")
+            elif untracked.stdout:
+                blockers.append("checkout_worktree_dirty")
+            return tuple(dict.fromkeys(blockers))
+        except (OSError, subprocess.SubprocessError):
+            return ("checkout_tree_unavailable",)
 
     @staticmethod
     def _run_completion_checks(request: VerificationRequest, checkout: Path, records: Sequence[dict[str, object]]) -> list[dict[str, object]]:
@@ -146,4 +314,10 @@ class VerificationPipeline:
         return checks
 
 
-__all__ = ["ReviewGate", "VerificationPipeline", "VerificationRequest", "VerificationResult"]
+__all__ = [
+    "ReviewGate",
+    "VerificationPipeline",
+    "VerificationRequest",
+    "VerificationResult",
+    "verification_evidence_binding",
+]

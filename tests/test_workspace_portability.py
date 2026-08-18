@@ -9,6 +9,7 @@ from agent_dev_platform.control_plane.models import (
     Checkout,
     Project,
     ProjectBinding,
+    TaskContract,
     WorkItem,
     WorkItemStatus,
     Workspace,
@@ -107,6 +108,14 @@ class WorkspacePortabilityTests(unittest.TestCase):
                 str(moved.resolve()),
             )
 
+            destination_store.save(TaskContract(
+                repository_id=rebound_project.repository_id,
+                project_id=rebound_project.project_id,
+                contract_id="learning_contract", base_revision="base",
+                dependencies=(), allowed_write_scopes=(".",),
+                acceptance_criteria=("capture learning",),
+                output_contract={"format": "learning"},
+            ))
             destination_store.save(WorkItem(
                 work_item_id="learning_work", title="learn",
                 task_contract_id="learning_contract", work_type="learning",

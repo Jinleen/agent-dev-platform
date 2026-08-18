@@ -26,6 +26,12 @@ from .models import (
     utc_now,
 )
 from .sqlite_store import SQLiteControlPlaneStore, SnapshotConflict
+from .limits import (
+    MAX_CONTRACT_DEPENDENCIES,
+    MAX_ITEM_DEPENDENCIES,
+    MAX_RUN_CONTRACTS,
+    MAX_RUN_ITEMS,
+)
 
 
 class DAGValidationError(ValueError):
@@ -78,17 +84,25 @@ class Scheduler:
         dependency_map: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         items = tuple(items)
+        if len(items) > MAX_RUN_ITEMS:
+            raise DAGValidationError("run exceeds the work item limit")
         item_ids = {item.work_item_id for item in items}
         if len(item_ids) != len(items):
             raise DAGValidationError("duplicate work item")
         contracts = dict(contracts or {})
+        if len(contracts) > MAX_RUN_CONTRACTS:
+            raise DAGValidationError("run exceeds the task contract limit")
         for item in items:
+            if len(item.dependencies) > MAX_ITEM_DEPENDENCIES:
+                raise DAGValidationError("work item exceeds the dependency limit")
             if item.task_contract_id not in contracts:
                 try:
                     contracts[item.task_contract_id] = self.store.get(TaskContract, item.task_contract_id)
                 except KeyError as exc:
                     raise DAGValidationError(f"unknown task contract: {item.task_contract_id}") from exc
         for contract in contracts.values():
+            if len(contract.dependencies) > MAX_CONTRACT_DEPENDENCIES:
+                raise DAGValidationError("task contract exceeds the dependency limit")
             try:
                 project = self.store.get(Project, contract.project_id)
             except KeyError as exc:
@@ -142,8 +156,8 @@ class Scheduler:
         try:
             unique_contracts = tuple({contract.contract_id: contract for contract in selected_contracts}.values())
             TaskContract.validate_compatible(unique_contracts)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise DAGValidationError(str(exc)) from exc
         # The model-level check is contract-ID based.  A run can reuse one
         # contract for multiple WorkItems, so always inspect the frozen item
         # graph directly to prevent parallel duplicate scopes.
@@ -192,8 +206,10 @@ class Scheduler:
             current_items = {item.work_item_id: self.store.get(WorkItem, item.work_item_id) for item in items}
             active_count = sum(
                 1
-                for lease in self.store.query(Lease)
-                if lease.status is LeaseStatus.ACTIVE and lease.expires_at > now
+                for lease in self.store.query(
+                    Lease, filters={"status": LeaseStatus.ACTIVE}
+                )
+                if lease.expires_at > now
             )
             capacity = max(0, self.max_concurrency - active_count)
             if capacity == 0:
@@ -247,8 +263,10 @@ class Scheduler:
     ) -> tuple[Lease, ...]:
         now = now or self.clock()
         expired: list[Lease] = []
-        for lease in tuple(self.store.query(Lease)):
-            if lease.status is not LeaseStatus.ACTIVE or (not force and lease.expires_at > now):
+        for lease in tuple(
+            self.store.query(Lease, filters={"status": LeaseStatus.ACTIVE})
+        ):
+            if not force and lease.expires_at > now:
                 continue
             if run_id is not None:
                 try:

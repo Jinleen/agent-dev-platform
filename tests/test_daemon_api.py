@@ -17,6 +17,96 @@ from agent_dev_platform.control_plane.models import Event
 
 
 class DaemonApiTests(unittest.TestCase):
+    def test_lock_open_failure_resets_startup_latch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                db_path=str(root / "state.sqlite"), scripts_dir="scripts/remote",
+                http_host="127.0.0.1", http_port=0,
+                data_dir=str(root / "data"), token_path=str(root / "data" / "token"),
+                endpoint_path=str(root / "data" / "endpoint.json"),
+                daemon_lock_path=str(root / "data" / "daemon.lock"),
+            )
+            daemon = Daemon(settings)
+            with patch(
+                "agent_dev_platform.interfaces.daemon.Path.open",
+                side_effect=OSError("lock open failed"),
+            ), self.assertRaisesRegex(OSError, "lock open failed"):
+                daemon.start()
+
+            self.assertFalse(daemon._starting)
+            self.assertIsNone(daemon._start_owner)
+            self.assertTrue(daemon._start_complete.is_set())
+
+    def test_http_thread_start_failure_closes_unserved_server_without_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                db_path=str(root / "state.sqlite"), scripts_dir="scripts/remote",
+                http_host="127.0.0.1", http_port=0,
+                data_dir=str(root / "data"), token_path=str(root / "data" / "token"),
+                endpoint_path=str(root / "data" / "endpoint.json"),
+                daemon_lock_path=str(root / "data" / "daemon.lock"),
+            )
+
+            class UnservedServer:
+                server_address = ("127.0.0.1", 43210)
+
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def serve_forever(self) -> None:
+                    return None
+
+                def shutdown(self) -> None:
+                    raise AssertionError("shutdown must not run before serve_forever")
+
+                def server_close(self) -> None:
+                    self.closed = True
+
+            server = UnservedServer()
+            daemon = Daemon(settings)
+            with patch(
+                "agent_dev_platform.http_server.create_authenticated_server",
+                return_value=server,
+            ), patch(
+                "agent_dev_platform.interfaces.daemon.threading.Thread.start",
+                side_effect=RuntimeError("thread start failed"),
+            ), self.assertRaisesRegex(RuntimeError, "thread start failed"):
+                daemon.start()
+
+            self.assertTrue(server.closed)
+            self.assertIsNone(daemon._lock_handle)
+
+    def test_endpoint_is_not_published_before_maintenance_thread_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                db_path=str(root / "state.sqlite"), scripts_dir="scripts/remote",
+                http_host="127.0.0.1", http_port=0,
+                data_dir=str(root / "data"), token_path=str(root / "data" / "token"),
+                endpoint_path=str(root / "data" / "endpoint.json"),
+                daemon_lock_path=str(root / "data" / "daemon.lock"),
+            )
+            daemon = Daemon(settings)
+            endpoint_states: list[bool] = []
+            real_start = threading.Thread.start
+
+            def start_thread(thread: threading.Thread) -> None:
+                if thread.name == "agent-dev-maintenance":
+                    endpoint_states.append(Path(settings.endpoint_path).exists())
+                    raise RuntimeError("maintenance start failed")
+                real_start(thread)
+
+            with patch.object(
+                threading.Thread, "start", autospec=True, side_effect=start_thread
+            ), self.assertRaisesRegex(RuntimeError, "maintenance start failed"):
+                daemon.start()
+
+            self.assertEqual(endpoint_states, [False])
+            self.assertFalse(Path(settings.endpoint_path).exists())
+            self.assertIsNone(daemon._lock_handle)
+
     def test_get_events_paginates_without_duplicates_or_gaps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -145,7 +235,8 @@ class DaemonApiTests(unittest.TestCase):
                 calls["provider"] += 1
                 return ()
 
-            def integration_tick(*, fencing_token):
+            def integration_tick(*, fencing_token, bound_only=False):
+                self.assertTrue(bound_only)
                 calls["integration"] += 1
                 return ()
 
@@ -237,7 +328,8 @@ class DaemonApiTests(unittest.TestCase):
             url = f"http://{endpoint.host}:{endpoint.port}/v1/health"
             with self.assertRaises(HTTPError) as denied:
                 urlopen(Request(url), timeout=5)
-            self.assertEqual(denied.exception.code, 401)
+            with denied.exception:
+                self.assertEqual(denied.exception.code, 401)
             with urlopen(Request(url, headers={"Authorization": f"Bearer {token}"}), timeout=5) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             self.assertEqual(payload["status"], "ok")
@@ -259,10 +351,12 @@ class DaemonApiTests(unittest.TestCase):
             url = f"http://{host}:{port}/v1/unknown"
             with self.assertRaises(HTTPError) as exc:
                 urlopen(Request(url, data=b"{bad", method="POST"), timeout=5)
-            self.assertEqual(exc.exception.code, 401)
+            with exc.exception:
+                self.assertEqual(exc.exception.code, 401)
             with self.assertRaises(HTTPError) as exc:
                 urlopen(Request(url, data=b"{}", headers={"Authorization": "Bearer token"}, method="POST"), timeout=5)
-            self.assertEqual(exc.exception.code, 404)
+            with exc.exception:
+                self.assertEqual(exc.exception.code, 404)
 
     def test_authenticated_server_tracks_and_drains_inflight_request_threads(self) -> None:
         service = ControlService.in_memory("scripts/remote")
@@ -372,7 +466,8 @@ class DaemonApiTests(unittest.TestCase):
         host, port = server.server_address[:2]
         with self.assertRaises(HTTPError) as exc:
             urlopen(Request(f"http://{host}:{port}/v1/health"), timeout=5)
-        self.assertEqual(exc.exception.code, 401)
+        with exc.exception:
+            self.assertEqual(exc.exception.code, 401)
 
     def test_authenticated_server_rejects_non_loopback_bind(self) -> None:
         with self.assertRaisesRegex(ValueError, "loopback"):

@@ -1,11 +1,15 @@
 {
   "mcpServers": {
     "agent-dev-platform": {
-      "command": "agent-dev-mcp",
+      "command": "./scripts/launch_agent_dev_mcp",
+      "cwd": ".",
       "env_vars": [
         "AGENT_DEV_DATA_DIR",
-        "AGENT_DEV_ENDPOINT_PATH"
-      ]
+        "AGENT_DEV_ENDPOINT_PATH",
+        "PATH"
+      ],
+      "startup_timeout_sec": 10,
+      "tool_timeout_sec": 60
     }
   }
 }

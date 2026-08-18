@@ -47,6 +47,7 @@ from agent_dev_platform.execution.providers.base import (
     WorkerRequest,
     WorkerSandbox,
 )
+from agent_dev_platform.execution.verification import verification_evidence_binding
 
 
 class ProviderStartFailure(RuntimeError):
@@ -271,8 +272,11 @@ class Coordinator:
         if item.status is not WorkItemStatus.AWAITING_VERIFICATION:
             raise ValueError("work item is not awaiting verification")
         persisted = self.store.get(IntegrationResult, integration.integration_result_id)
-        if persisted != integration or integration.status is not IntegrationStatus.APPLIED:
-            raise ValueError("integration result is not applied")
+        if persisted != integration or integration.status not in {
+            IntegrationStatus.APPLIED,
+            IntegrationStatus.AWAITING_APPROVAL,
+        }:
+            raise ValueError("integration result is not verified and commit-ready")
         if not verification_passed or not verification_evidence_digest:
             raise ValueError("verification evidence did not pass")
         evidence_matches = self.store.query(Artifact, filters={"hash": verification_evidence_digest})
@@ -305,6 +309,16 @@ class Coordinator:
             raise ValueError("integration result has no checkout")
         if not integration.tree_hash:
             raise ValueError("integration result has no tree hash")
+        expected_evidence_binding = verification_evidence_binding(
+            integration,
+            contract,
+            checkout_id=integration.checkout_id,
+        )
+        if any(
+            evidence.metadata.get(key) != value
+            for key, value in expected_evidence_binding.items()
+        ):
+            raise ValueError("verification evidence does not match integration")
         ready = item.transition(WorkItemStatus.READY_FOR_INTEGRATION)
         integrating = ready.transition(WorkItemStatus.INTEGRATING)
         verified = integrating.transition(WorkItemStatus.VERIFIED)
@@ -528,17 +542,43 @@ class Coordinator:
             raise ProviderStartFailure(str(exc), confirmed=confirmed) from exc
         try:
             handle = replace(handle, metadata=self._recovery_metadata(request, handle))
+            # Own the live handle in memory before publishing its durable
+            # identity. If SQLite fails and provider.stop also fails, the
+            # maintenance loop must retain the only available cleanup handle.
+            self._provider_handles[attempt_id] = (provider, handle)
+            self._provider_started_at[attempt_id] = time.monotonic()
             self._persist_provider_identity(handle)
-        except Exception:
+        except Exception as persist_exc:
             # A provider must never remain unmanaged if durable identity
             # registration fails after the external process was started.
-            self._stop_provider_handle(provider, handle, state="failed")
-            self._fail_provider_attempt(attempt_id)
-            self.store.append_event(Event(kind="provider.identity_persist_failed", entity_id=attempt_id, payload={"provider": handle.provider_name}))
-            raise
+            cleanup_confirmed = self._stop_provider_handle(
+                provider, handle, state="failed"
+            )
+            if cleanup_confirmed:
+                self._fail_provider_attempt(attempt_id)
+            else:
+                # A transient first write may recover. Persist a cleanup-owned
+                # identity when possible, but never surrender the in-memory
+                # handle or release its Lease while the process may be live.
+                try:
+                    self._persist_provider_identity(handle)
+                    self._mark_provider_cleanup_pending(
+                        handle, target_state="failed"
+                    )
+                except Exception:
+                    pass
+            self.store.append_event(Event(
+                kind="provider.identity_persist_failed",
+                entity_id=attempt_id,
+                payload={
+                    "provider": handle.provider_name,
+                    "cleanup_confirmed": cleanup_confirmed,
+                },
+            ))
+            raise ProviderStartFailure(
+                str(persist_exc), confirmed=cleanup_confirmed
+            ) from persist_exc
         self.store.append_event(Event(kind="provider.started", entity_id=attempt_id, payload={"provider": handle.provider_name}))
-        self._provider_handles[attempt_id] = (provider, handle)
-        self._provider_started_at[attempt_id] = time.monotonic()
         return handle
 
     def reconcile_provider_attempt(self, handle: ProviderHandle, provider: WorkerProvider) -> Attempt:
@@ -926,8 +966,10 @@ class Coordinator:
             ]
             cleanup_pending_attempts.update(startup_cleanup_targets)
             expirable_attempt_ids: set[str] = set()
-            for lease in self.store.query(Lease):
-                if lease.status is not LeaseStatus.ACTIVE or lease.expires_at > now:
+            for lease in self.store.query(
+                Lease, filters={"status": LeaseStatus.ACTIVE}
+            ):
+                if lease.expires_at > now:
                     continue
                 if lease.attempt_id in cleanup_pending_attempts:
                     continue
@@ -1268,10 +1310,11 @@ class Coordinator:
         }
         expired_attempt_ids = {
             lease.attempt_id
-            for lease in self.store.query(Lease)
+            for lease in self.store.query(
+                Lease, filters={"status": LeaseStatus.ACTIVE}
+            )
             if lease.work_item_id in run_items
             and lease.attempt_id not in live
-            and lease.status is LeaseStatus.ACTIVE
             and (force_stale or lease.expires_at <= now)
         }
         expired = self.scheduler.expire_leases(

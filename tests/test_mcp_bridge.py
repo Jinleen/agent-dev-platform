@@ -148,6 +148,39 @@ class MCPBridgeTests(unittest.TestCase):
             bridge.serve(io.StringIO('{"name":"daemon_stop","arguments":{}}\n'), output)
             self.assertIn("forbidden_tool", output.getvalue())
 
+    def test_events_pagination_keeps_the_same_response_envelope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text(
+                "local-token-012345678901234567890123\n", encoding="utf-8"
+            )
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text(
+                '{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}'
+                % (token, os.getpid(), _read_pid_start_time(os.getpid())),
+                encoding="utf-8",
+            )
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            response = {"events": [], "next_cursor": None}
+
+            with patch(
+                "agent_dev_platform.interfaces.mcp_bridge.request_json",
+                return_value=response,
+            ) as request:
+                first = bridge.call("events", {})
+                paged = bridge.call("events", {"page_size": 25, "cursor": "abc"})
+
+            self.assertEqual(first, response)
+            self.assertEqual(paged, response)
+            self.assertEqual(request.call_args_list[0].args[2:4], ("GET", "/v1/events"))
+            self.assertEqual(
+                request.call_args_list[1].args[2:4],
+                ("GET", "/v1/events?page_size=25&cursor=abc"),
+            )
+
     def test_query_actions_use_same_http_shapes_as_cli_and_writes_get_idempotency_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -270,6 +303,46 @@ class MCPBridgeTests(unittest.TestCase):
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "agent-dev-platform")
             self.assertTrue(any(tool["name"] == "run_status" for tool in lines[1]["result"]["tools"]))
             self.assertFalse(lines[2]["result"]["isError"])
+
+    def test_tool_list_projects_the_daemon_input_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text(
+                "local-token-012345678901234567890123\n", encoding="utf-8"
+            )
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text(
+                '{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}'
+                % (token, os.getpid(), _read_pid_start_time(os.getpid())),
+                encoding="utf-8",
+            )
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+            schema = {
+                "type": "object",
+                "properties": {"run_id": {"type": "string"}},
+                "required": ["run_id"],
+                "additionalProperties": False,
+            }
+            with patch.object(
+                bridge,
+                "call",
+                return_value={
+                    "actions": {
+                        "run_status": {
+                            "description": "Read one Run snapshot.",
+                            "input_schema": schema,
+                        }
+                    }
+                },
+            ):
+                tools = bridge._tool_definitions()
+
+            run_status = next(tool for tool in tools if tool["name"] == "run_status")
+            self.assertEqual(run_status["description"], "Read one Run snapshot.")
+            self.assertEqual(run_status["inputSchema"], schema)
 
 
 if __name__ == "__main__":

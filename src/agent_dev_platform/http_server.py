@@ -14,6 +14,7 @@ from agent_dev_platform.control_service import (
     CommandError,
     CommandIdRequired,
     CommandNotFound,
+    IntegrationCommandError,
     RevisionConflict,
     StateConflict,
     UnsupportedCommand,
@@ -78,10 +79,19 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                         )
                     if any(len(values) != 1 for values in query.values()):
                         raise CommandError("events query fields must not be repeated")
+                    if query.get("cursor") == [""]:
+                        raise CommandError("invalid cursor")
                     payload = {
                         "action": "events",
                         **{key: values[0] for key, values in query.items()},
                     }
+                    if "page_size" in payload:
+                        try:
+                            payload["page_size"] = int(payload["page_size"])
+                        except (TypeError, ValueError) as exc:
+                            raise CommandError(
+                                "page_size must be a positive integer"
+                            ) from exc
                     self.send_json(
                         HTTPStatus.OK, self.service.execute_command(payload)
                     )
@@ -191,6 +201,18 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except IdempotencyConflict as exc:
             self.send_json(HTTPStatus.CONFLICT, {"ok": False, "error": {"code": "idempotency_conflict", "message": str(exc)}})
+        except IntegrationCommandError as exc:
+            self.send_json(
+                HTTPStatus(exc.http_status),
+                {
+                    "ok": False,
+                    "error": {
+                        "code": exc.code,
+                        "message": str(exc),
+                        "details": exc.details,
+                    },
+                },
+            )
         except RevisionConflict as exc:
             self.send_json(HTTPStatus.CONFLICT, {"ok": False, "error": {"code": exc.code, "message": str(exc)}})
         except StateConflict as exc:

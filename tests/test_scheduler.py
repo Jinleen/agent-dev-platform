@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_dev_platform.control_plane.models import (
     Artifact,
@@ -112,6 +113,29 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.store.get(WorkItem, "work_b").status, WorkItemStatus.PENDING)
         self.assertEqual(self.store.get(WorkItem, "work_c").status, WorkItemStatus.LEASED)
 
+    def test_claim_counts_only_indexed_active_leases(self) -> None:
+        contract = self._contract("contract_bounded_leases")
+        item = WorkItem(
+            work_item_id="work_bounded_leases",
+            title="bounded",
+            task_contract_id=contract.contract_id,
+        )
+        self.store.save(contract)
+        self.store.save(item)
+        bundle = self._bundle("bundle_bounded_leases")
+
+        with patch.object(self.store, "query", wraps=self.store.query) as query:
+            claimed = self.scheduler.claim_ready(
+                "run_1", (item,), {item.work_item_id: bundle},
+                holder="worker", fencing_token=self.token,
+            )
+
+        self.assertEqual(len(claimed), 1)
+        self.assertIn(
+            unittest.mock.call(type(claimed[0]), filters={"status": LeaseStatus.ACTIVE}),
+            query.call_args_list,
+        )
+
     def test_expired_lease_times_out_attempt_and_makes_work_retryable(self) -> None:
         contract = self._contract("contract_a")
         item = WorkItem(work_item_id="work_a", title="a", task_contract_id=contract.contract_id)
@@ -184,6 +208,27 @@ class SchedulerTests(unittest.TestCase):
         second_item = WorkItem(work_item_id="work_b", title="b", task_contract_id=second.contract_id)
         with self.assertRaisesRegex(DAGValidationError, "overlapping"):
             self.scheduler.validate_dag((first_item, second_item), {first.contract_id: first, second.contract_id: second})
+
+    def test_item_dependency_cannot_replace_contract_base_dependency(self) -> None:
+        first = self._contract("contract_serial_a", scope="src")
+        second = self._contract("contract_serial_b", scope="src/main.py")
+        first_item = WorkItem(
+            work_item_id="work_serial_a",
+            title="a",
+            task_contract_id=first.contract_id,
+        )
+        second_item = WorkItem(
+            work_item_id="work_serial_b",
+            title="b",
+            task_contract_id=second.contract_id,
+            dependencies=(first_item.work_item_id,),
+        )
+
+        with self.assertRaisesRegex(DAGValidationError, "overlapping"):
+            self.scheduler.validate_dag(
+                (first_item, second_item),
+                {first.contract_id: first, second.contract_id: second},
+            )
 
     def test_deep_dag_validation_is_iterative(self) -> None:
         contract = self._contract("contract_deep", scope="docs")

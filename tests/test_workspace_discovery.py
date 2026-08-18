@@ -190,6 +190,34 @@ class WorkspaceDiscoveryTests(unittest.TestCase):
             result = WorkspaceDiscovery(root, max_depth=1).discover()
             self.assertEqual(result.repositories, ())
 
+    def test_discovery_stops_at_directory_and_entry_budgets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            self._git_repo(root, "root")
+            for name in ("a", "b", "c", "d"):
+                project = root / name
+                project.mkdir()
+                (project / "package.json").write_text(
+                    '{"name":"' + name + '"}', encoding="utf-8"
+                )
+
+            directory_limited = WorkspaceDiscovery(
+                root, max_directories=2, max_entries=100
+            ).discover()
+            entry_limited = WorkspaceDiscovery(
+                root, max_directories=100, max_entries=2
+            ).discover()
+
+            self.assertIn(
+                "discovery directory budget exhausted",
+                directory_limited.diagnostics,
+            )
+            self.assertIn(
+                "discovery entry budget exhausted", entry_limited.diagnostics
+            )
+            self.assertLess(len(directory_limited.projects), 5)
+            self.assertLess(len(entry_limited.projects), 5)
+
     def test_directory_discovery_keeps_depth_first_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

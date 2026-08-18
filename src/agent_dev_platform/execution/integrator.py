@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import os
@@ -100,6 +101,7 @@ class Integrator:
         if lock_timeout_seconds <= 0:
             raise ValueError("lock_timeout_seconds must be positive")
         self.lock_timeout_seconds = float(lock_timeout_seconds)
+        self._reconciliation_after_id: str | None = None
 
     def integrate(self, request: IntegrationRequest) -> IntegrationResult:
         applied = False
@@ -110,6 +112,11 @@ class Integrator:
                 self._validate_dependencies(request, request.dependency_artifacts)
                 changed_paths = self._patch_paths(patch)
                 self._validate_scopes(changed_paths, request.contract.allowed_write_scopes)
+                # The Worker produced the immutable patch from this controlled
+                # checkout. Rebuild the integration input from the frozen base
+                # before applying that Artifact, so uncommitted Worker files
+                # cannot become an implicit second input channel.
+                self._restore_frozen_base_strict(request.checkout.absolute_path)
                 self._apply_patch(request.checkout.absolute_path, patch)
                 applied = True
                 tree_hash = self._tree_hash(request.checkout.absolute_path)
@@ -123,18 +130,18 @@ class Integrator:
                 try:
                     self.store.save_new_fenced(result, fencing_token=request.fencing_token)
                 except Exception:
-                    self._restore_checkout(request.checkout.absolute_path)
+                    self._restore_best_effort(request.checkout.absolute_path)
                     applied = False
                     raise IntegrationFailure("persistence_failed", "integration result could not be persisted")
                 return result
         except GitCommandTimeout as exc:
             if applied:
-                self._restore_checkout(request.checkout.absolute_path)
+                self._restore_best_effort(request.checkout.absolute_path)
             result = self._record_failure(request, "git_timeout")
             raise IntegrationFailure("git_timeout", str(exc), result=result) from exc
         except IntegrationFailure as exc:
             if applied:
-                self._restore_checkout(request.checkout.absolute_path)
+                self._restore_best_effort(request.checkout.absolute_path)
             if exc.result is None:
                 result = self._record_failure(request, exc.code)
                 raise IntegrationFailure(exc.code, str(exc), result=result) from exc
@@ -147,12 +154,12 @@ class Integrator:
             raise IntegrationFailure("artifact_integrity", str(exc), result=result) from exc
         except GitOperationTimeout as exc:
             if applied:
-                self._restore_checkout(request.checkout.absolute_path)
+                self._restore_best_effort(request.checkout.absolute_path)
             result = self._record_failure(request, "git_timeout")
             raise IntegrationFailure("git_timeout", str(exc), result=result) from exc
         except (GitAdapterError, subprocess.SubprocessError, OSError) as exc:
             if applied:
-                self._restore_checkout(request.checkout.absolute_path)
+                self._restore_best_effort(request.checkout.absolute_path)
             result = self._record_failure(request, "patch_apply_failed")
             raise IntegrationFailure("patch_apply_failed", str(exc), result=result) from exc
         except (KeyError, ValueError, TypeError) as exc:
@@ -234,7 +241,10 @@ class Integrator:
 
     def _validate_dependencies(self, request: IntegrationRequest, dependencies: Sequence[Artifact]) -> None:
         for dependency in dependencies:
-            self.artifacts.get(dependency)
+            if dependency.kind == "integration-base":
+                self._validate_integration_base_dependency(request, dependency)
+            else:
+                self.artifacts.get(dependency)
         expected = tuple(request.contract.dependencies or ())
         if not expected:
             if dependencies:
@@ -247,33 +257,84 @@ class Integrator:
             if not isinstance(dependency_id, str) or not dependency_id:
                 raise IntegrationFailure("dependency_provenance_missing", "dependency artifact has no source contract")
             if dependency_id in supplied:
+                existing = supplied[dependency_id]
+                if existing.kind == "integration-base" and artifact.kind != "integration-base":
+                    supplied[dependency_id] = artifact
+                    continue
+                if artifact.kind == "integration-base" and existing.kind != "integration-base":
+                    continue
                 raise IntegrationFailure("duplicate_dependency_artifact", "duplicate dependency artifact")
             supplied[dependency_id] = artifact
         if set(supplied) != set(expected):
             raise IntegrationFailure("dependency_mismatch", "dependency artifacts do not match task contract dependencies")
 
+    def _validate_integration_base_dependency(
+        self, request: IntegrationRequest, dependency: Artifact
+    ) -> None:
+        contract = request.contract
+        dependency_id = contract._base_source_dependency_id()
+        if not dependency_id:
+            raise IntegrationFailure(
+                "unexpected_dependency_artifact",
+                "integration base requires a contract base source",
+            )
+        commit_sha = self._resolve_base_sha(contract)
+        metadata = dependency.metadata
+        if (
+            dependency.uri != f"integration://{dependency_id}"
+            or dependency.hash != commit_sha
+            or dependency.base_sha != commit_sha
+            or metadata.get("dependency_id") != dependency_id
+            or metadata.get("repository_id") != contract.repository_id
+            or metadata.get("commit_sha") != commit_sha
+        ):
+            raise IntegrationFailure(
+                "dependency_provenance_mismatch",
+                "integration base does not match the committed dependency",
+            )
+
     @staticmethod
     def _patch_paths(patch: bytes) -> tuple[str, ...]:
-        text = patch.decode("utf-8", "replace")
+        parsed = Integrator._run_git(
+            ["git", "apply", "--numstat", "-z", "-"], input=patch
+        )
+        if parsed.returncode != 0:
+            raise IntegrationFailure("invalid_patch", "patch paths could not be parsed")
         paths: list[str] = []
+        for record in parsed.stdout.split(b"\0"):
+            if not record:
+                continue
+            fields = record.split(b"\t", 2)
+            if len(fields) != 3:
+                raise IntegrationFailure("invalid_patch", "patch path record is invalid")
+            try:
+                paths.append(fields[2].decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise IntegrationFailure(
+                    "invalid_patch", "patch path must be valid UTF-8"
+                ) from exc
+        text = patch.decode("utf-8", "replace")
         for line in text.splitlines():
-            if line.startswith("diff --git "):
-                marker = line.find(" b/")
-                if marker >= 0:
-                    path = line[marker + 3:].strip('"')
-                    if path == "/dev/null" or not path or path.startswith("/") or ".." in Path(path).parts:
-                        raise IntegrationFailure("scope_violation", "patch path escapes repository")
-                    paths.append(path)
-                    continue
-            if line.startswith("+++ b/"):
-                path = line[6:]
-                if path == "/dev/null" or not path:
-                    continue
-                if path.startswith("/") or ".." in Path(path).parts:
-                    raise IntegrationFailure("scope_violation", "patch path escapes repository")
-                paths.append(path)
+            if not line.startswith(("rename from ", "copy from ")):
+                continue
+            raw_path = line.split(" ", 2)[2]
+            try:
+                source_path = ast.literal_eval(raw_path) if raw_path.startswith('"') else raw_path
+            except (SyntaxError, ValueError) as exc:
+                raise IntegrationFailure("invalid_patch", "patch source path is invalid") from exc
+            if not isinstance(source_path, str):
+                raise IntegrationFailure("invalid_patch", "patch source path is invalid")
+            paths.append(source_path)
         if not paths:
             raise IntegrationFailure("invalid_patch", "patch contains no supported file paths")
+        for path in paths:
+            if (
+                path == "/dev/null"
+                or not path
+                or path.startswith("/")
+                or ".." in Path(path).parts
+            ):
+                raise IntegrationFailure("scope_violation", "patch path escapes repository")
         return tuple(dict.fromkeys(paths))
 
     @staticmethod
@@ -298,15 +359,32 @@ class Integrator:
         )
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
-            Integrator._restore_checkout(checkout_path)
+            Integrator._restore_best_effort(checkout_path)
             raise IntegrationFailure("conflict", detail or "git apply failed")
 
     @staticmethod
-    def _restore_checkout(checkout_path: str) -> None:
-        for command in (
+    def _restore_commands(checkout_path: str) -> tuple[list[str], ...]:
+        return (
             ["git", "-C", checkout_path, "reset", "--hard", "HEAD"],
-            ["git", "-C", checkout_path, "clean", "-fd"],
-        ):
+            ["git", "-C", checkout_path, "clean", "-ffdx"],
+        )
+
+    @staticmethod
+    def _restore_frozen_base_strict(checkout_path: str) -> None:
+        """Rebuild the sole integration input from HEAD or fail closed."""
+        for command in Integrator._restore_commands(checkout_path):
+            completed = Integrator._run_git(command, text=True)
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).strip()
+                raise IntegrationFailure(
+                    "checkout_restore_failed",
+                    detail or f"checkout restore failed: {' '.join(command)}",
+                )
+
+    @staticmethod
+    def _restore_best_effort(checkout_path: str) -> None:
+        """Try to clean up after an existing primary integration failure."""
+        for command in Integrator._restore_commands(checkout_path):
             try:
                 Integrator._run_git(command)
             except Exception:
@@ -510,7 +588,10 @@ class Integrator:
                 raise IntegrationFailure("commit_finalize_failed", str(exc)) from exc
             return committed
 
-    def reconcile_commits(self, *, fencing_token: int) -> tuple[dict[str, str], ...]:
+    def reconcile_commits(
+        self, *, fencing_token: int, page_size: int = 100,
+        bound_only: bool = False,
+    ) -> tuple[dict[str, str], ...]:
         """Reconcile Git commits that may have crossed the SQLite boundary.
 
         This is deliberately conservative: a matching integration tree may be
@@ -518,9 +599,28 @@ class Integrator:
         unexpected checkout HEAD is recorded as a conflict and never silently
         adopted as a successful integration.
         """
+        if page_size <= 0 or page_size > 200:
+            raise ValueError("reconciliation page_size must be between 1 and 200")
         self.store._assert_fencing_token(fencing_token)  # type: ignore[attr-defined]
         outcomes: list[dict[str, str]] = []
-        for integration in self.store.query(IntegrationResult, filters={"status": IntegrationStatus.AWAITING_APPROVAL}):
+        page = self.store.query_page(
+            IntegrationResult,
+            page_size=page_size,
+            after_entity_id=self._reconciliation_after_id,
+            filters={"status": IntegrationStatus.AWAITING_APPROVAL},
+        )
+        selected = page[:page_size]
+        self._reconciliation_after_id = (
+            selected[-1].integration_result_id
+            if len(page) > page_size and selected
+            else None
+        )
+        for integration in selected:
+            # A normal awaiting-approval result has not crossed the Git/SQLite
+            # commit boundary and needs no polling. Only a durably bound Grant
+            # proves commit was authorized before a possible crash.
+            if bound_only and integration.approval_grant_id is None:
+                continue
             try:
                 outcome = self._reconcile_commit(integration, fencing_token=fencing_token)
             except Exception as exc:

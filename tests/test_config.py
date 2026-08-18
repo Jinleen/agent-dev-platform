@@ -39,6 +39,15 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.artifact_lock_timeout_seconds, 8.5)
         self.assertEqual(settings.maintenance_stop_timeout_seconds, 2.5)
 
+    def test_load_settings_wires_directory_discovery_budgets(self) -> None:
+        settings = load_settings({
+            "AGENT_DEV_DISCOVERY_MAX_DIRECTORIES": "321",
+            "AGENT_DEV_DISCOVERY_MAX_ENTRIES": "654",
+        })
+
+        self.assertEqual(settings.discovery_max_directories, 321)
+        self.assertEqual(settings.discovery_max_entries, 654)
+
     def test_default_database_path_is_expanded_under_configured_data_dir(self) -> None:
         settings = load_settings({"AGENT_DEV_DATA_DIR": "/tmp/agent-dev-data"})
         self.assertEqual(settings.db_path, "/tmp/agent-dev-data/state.sqlite")

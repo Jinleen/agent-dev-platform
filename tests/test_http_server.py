@@ -8,8 +8,8 @@ from http import HTTPStatus
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from agent_dev_platform.control_service import ControlService
-from agent_dev_platform.http_server import create_server
+from agent_dev_platform.control_service import ControlService, IntegrationCommandError
+from agent_dev_platform.http_server import create_authenticated_server, create_server
 
 
 class HttpServerTests(unittest.TestCase):
@@ -163,6 +163,58 @@ class HttpServerTests(unittest.TestCase):
             thread.join(timeout=5)
             server.server_close()
             self.assertFalse(thread.is_alive())
+
+    def test_integration_errors_preserve_domain_code_and_http_status(self) -> None:
+        class FailingService:
+            error = IntegrationCommandError(
+                "scope_violation", "path is outside scope", http_status=400,
+                details={"integration_result_id": "integration-1"},
+            )
+
+            def execute_command(self, _payload):
+                raise self.error
+
+        service = FailingService()
+        server = create_authenticated_server(
+            service, "127.0.0.1", 0, "local-token"
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            host, port = server.server_address
+            for code, expected_status in (
+                ("scope_violation", HTTPStatus.BAD_REQUEST),
+                ("conflict", HTTPStatus.CONFLICT),
+                ("repository_lock_timeout", HTTPStatus.SERVICE_UNAVAILABLE),
+            ):
+                service.error = IntegrationCommandError(
+                    code, f"integration failed: {code}",
+                    http_status=expected_status.value,
+                    details={"integration_result_id": "integration-1"},
+                )
+                request = Request(
+                    f"http://{host}:{port}/v1/commands",
+                    data=b'{"action":"integration_apply","command_id":"cmd"}',
+                    method="POST",
+                    headers={
+                        "Authorization": "Bearer local-token",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with self.assertRaises(HTTPError) as raised:
+                    urlopen(request, timeout=5)
+                with closing(raised.exception):
+                    payload = json.loads(raised.exception.read())
+                    self.assertEqual(raised.exception.code, expected_status.value)
+                    self.assertEqual(payload["error"]["code"], code)
+                    self.assertEqual(
+                        payload["error"]["details"]["integration_result_id"],
+                        "integration-1",
+                    )
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
 
 
 if __name__ == "__main__":

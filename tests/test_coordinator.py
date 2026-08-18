@@ -7,11 +7,15 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_dev_platform.control_plane.coordinator import Coordinator
+from agent_dev_platform.control_plane.coordinator import Coordinator, ProviderStartFailure
 from agent_dev_platform.control_plane.models import (
     Attempt,
     AttemptStatus,
     Artifact,
+    IntegrationResult,
+    IntegrationStatus,
+    Lease,
+    LeaseStatus,
     ContextBundle,
     ContextSource,
     InstructionManifest,
@@ -55,6 +59,50 @@ class CoordinatorTests(unittest.TestCase):
             instruction_manifest=InstructionManifest(entries=("AGENTS.md",), manifest_hash="manifest"),
             input_artifacts=(Artifact(kind="input", hash="input", uri="memory://input"),),
         )
+
+    def test_verification_evidence_cannot_be_replayed_across_integrations(self) -> None:
+        contract = self.store.save(self._contract())
+        item = self.store.save(WorkItem(
+            work_item_id="work-verification-binding", title="verify",
+            task_contract_id=contract.contract_id,
+            status=WorkItemStatus.AWAITING_VERIFICATION,
+        ))
+        attempt = self.store.save(Attempt(
+            work_item_id=item.work_item_id,
+            attempt_id="attempt-verification-binding",
+            status=AttemptStatus.OUTPUT_ACCEPTED,
+        ))
+        integration = self.store.save(IntegrationResult(
+            integration_result_id="integration-current",
+            repository_id=contract.repository_id,
+            tree_hash="tree-current",
+            base_sha=contract.base_revision,
+            source_contract_id=contract.contract_id,
+            checkout_id="checkout-current",
+            source_attempt_id=attempt.attempt_id,
+            status=IntegrationStatus.APPLIED,
+        ))
+        evidence = self.store.save(Artifact(
+            artifact_id="verification-replayed", kind="verification-report",
+            hash="verification-replayed-hash", uri="content://verification-replayed",
+            metadata={
+                "passed": True,
+                "integration_result_id": "integration-other",
+                "repository_id": contract.repository_id,
+                "checkout_id": integration.checkout_id,
+                "tree_hash": integration.tree_hash,
+                "source_contract_id": contract.contract_id,
+                "source_attempt_id": attempt.attempt_id,
+                "contract_revision": contract.revision,
+            },
+        ))
+
+        with self.assertRaisesRegex(ValueError, "does not match integration"):
+            self.coordinator.mark_integration_succeeded(
+                item.work_item_id,
+                integration,
+                verification_evidence_digest=evidence.hash,
+            )
 
     def test_create_and_start_run_persists_dag_and_events(self) -> None:
         run = Run(workspace_id="workspace_1", title="demo", run_id="run_1")
@@ -352,6 +400,74 @@ class CoordinatorTests(unittest.TestCase):
         self.store.activate_daemon("new-daemon", "epoch_2")
         with self.assertRaises(FencingConflict):
             self.coordinator.reconcile_provider_attempt(handle, provider)
+
+    def test_identity_persist_and_stop_failure_retains_live_provider_ownership(self) -> None:
+        contract = self._contract()
+        run = Run(
+            workspace_id="workspace_1", title="identity failure",
+            run_id="run_identity_failure",
+        )
+        item = WorkItem(
+            work_item_id="work_identity_failure", title="implement",
+            task_contract_id=contract.contract_id, run_id=run.run_id,
+        )
+        self.coordinator.create_run(run, (contract,), (item,))
+        self.coordinator.start_run(run.run_id)
+        lease = self.coordinator.claim(
+            run.run_id, {item.work_item_id: self._bundle()}, holder="worker"
+        )[0]
+        bundle = self._bundle()
+        request = WorkerRequest(
+            attempt_id=lease.attempt_id, work_item_id=item.work_item_id,
+            base_sha="base", context_bundle=bundle,
+            instruction_manifest=bundle.instruction_manifest,
+            output_schema={"type": "object"},
+            sandbox=WorkerSandbox(
+                checkout_root="/tmp/checkout",
+                read_roots=("/tmp/checkout",),
+                writable_roots=("/tmp/checkout/src",),
+            ),
+            fencing_token=self.token,
+        )
+        provider = FakeWorkerProvider(scenarios={
+            lease.attempt_id: FakeWorkerScenario.failure(),
+        })
+        provider.stop = lambda _handle: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            RuntimeError("stop failed")
+        )
+
+        with patch.object(
+            self.coordinator, "_persist_provider_identity",
+            side_effect=RuntimeError("identity failed"),
+        ), self.assertRaises(ProviderStartFailure) as raised:
+            self.coordinator.start_attempt_with_provider(
+                lease.attempt_id, request, provider
+            )
+
+        self.assertFalse(raised.exception.confirmed)
+        self.assertEqual(
+            self.store.get(Attempt, lease.attempt_id).status,
+            AttemptStatus.RUNNING,
+        )
+        self.assertIsNotNone(self.store.active_lease(item.work_item_id))
+        self.assertIsNotNone(
+            self.coordinator.active_provider_handle(lease.attempt_id)
+        )
+
+    def test_maintenance_queries_only_active_leases(self) -> None:
+        query = self.store.query
+        observed: list[dict[str, object] | None] = []
+
+        def observe(entity_type, *, filters=None):
+            if entity_type is Lease:
+                observed.append(filters)
+            return query(entity_type, filters=filters)
+
+        with patch.object(self.store, "query", side_effect=observe):
+            self.coordinator.maintenance_tick()
+
+        self.assertIn({"status": LeaseStatus.ACTIVE}, observed)
+        self.assertNotIn(None, observed)
 
     def test_provider_reconcile_exception_releases_lease_and_retries_item(self) -> None:
         contract = self._contract()

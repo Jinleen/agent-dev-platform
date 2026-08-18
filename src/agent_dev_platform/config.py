@@ -26,6 +26,8 @@ class Settings:
     discovery_max_depth: int = 32
     discovery_max_repositories: int = 128
     discovery_max_scan_bytes: int = 64 * 1024 * 1024
+    discovery_max_directories: int = 10_000
+    discovery_max_entries: int = 100_000
     maintenance_interval_seconds: float = 1.0
     maintenance_stop_timeout_seconds: float = 5.0
     integration_lock_timeout_seconds: float = 30.0
@@ -87,6 +89,8 @@ class Settings:
             raise ValueError("security_mode must be strict-local or compatible")
         if self.http_max_body_bytes <= 0 or self.http_max_header_bytes <= 0 or self.http_max_concurrency <= 0:
             raise ValueError("HTTP safety limits must be positive")
+        if self.discovery_max_directories <= 0 or self.discovery_max_entries <= 0:
+            raise ValueError("discovery traversal limits must be positive")
         if not math.isfinite(float(self.provider_max_runtime_seconds)) or self.provider_max_runtime_seconds <= 0:
             raise ValueError("provider_max_runtime_seconds must be a finite positive number")
         if self.codex_max_line_bytes <= 0:
@@ -127,6 +131,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         discovery_max_depth=int(values.get("AGENT_DEV_DISCOVERY_MAX_DEPTH", "32")),
         discovery_max_repositories=int(values.get("AGENT_DEV_DISCOVERY_MAX_REPOSITORIES", "128")),
         discovery_max_scan_bytes=int(values.get("AGENT_DEV_DISCOVERY_MAX_SCAN_BYTES", str(64 * 1024 * 1024))),
+        discovery_max_directories=int(values.get("AGENT_DEV_DISCOVERY_MAX_DIRECTORIES", "10000")),
+        discovery_max_entries=int(values.get("AGENT_DEV_DISCOVERY_MAX_ENTRIES", "100000")),
         maintenance_interval_seconds=float(values.get("AGENT_DEV_MAINTENANCE_INTERVAL_SECONDS", "1.0")),
         maintenance_stop_timeout_seconds=float(values.get("AGENT_DEV_MAINTENANCE_STOP_TIMEOUT_SECONDS", "5.0")),
         integration_lock_timeout_seconds=float(values.get("AGENT_DEV_INTEGRATION_LOCK_TIMEOUT_SECONDS", "30.0")),

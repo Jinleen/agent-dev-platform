@@ -7,7 +7,15 @@ import os
 import tempfile
 from pathlib import Path
 
-from agent_dev_platform.control_plane.models import LearningProposal, Project, WorkItem, WorkItemStatus, Workspace
+from agent_dev_platform.control_plane.models import (
+    LearningProposal,
+    Project,
+    Run,
+    TaskContract,
+    WorkItem,
+    WorkItemStatus,
+    Workspace,
+)
 from agent_dev_platform.control_plane.sqlite_store import SQLiteControlPlaneStore
 
 
@@ -35,6 +43,36 @@ class LearningProposalService:
     def create_cross_project(self, *, title: str, content: str, source_ids: tuple[str, ...], workspace_id: str) -> LearningProposal:
         return self.create(LearningProposal(title=title, content=content, owner_scope="workspace", owner_id=workspace_id, source_ids=source_ids, target_path="docs/solutions/shared.md"))
 
+    def _validate_work_item_owner(
+        self, proposal: LearningProposal, item: WorkItem
+    ) -> None:
+        try:
+            contract = self.store.get(TaskContract, item.task_contract_id)
+        except KeyError as exc:
+            raise LearningOwnershipError(
+                "learning work item contract is not registered"
+            ) from exc
+        if proposal.owner_scope == "project":
+            if contract.project_id != proposal.owner_id:
+                raise LearningOwnershipError(
+                    "learning work item does not match proposal owner project"
+                )
+            return
+        if not item.run_id:
+            raise LearningOwnershipError(
+                "workspace learning work item is not attached to a run"
+            )
+        try:
+            run = self.store.get(Run, item.run_id)
+        except KeyError as exc:
+            raise LearningOwnershipError(
+                "workspace learning run is not registered"
+            ) from exc
+        if run.workspace_id != proposal.owner_id:
+            raise LearningOwnershipError(
+                "learning work item does not match proposal owner workspace"
+            )
+
     def approve(self, proposal_id: str, *, work_item_id: str) -> LearningProposal:
         proposal = self.store.get(LearningProposal, proposal_id)
         if proposal.materialized or not work_item_id:
@@ -45,6 +83,7 @@ class LearningProposalService:
             raise LearningOwnershipError("learning work item is not registered") from exc
         if item.work_type != "learning":
             raise LearningOwnershipError("approval requires a dedicated learning work item")
+        self._validate_work_item_owner(proposal, item)
         approved = replace(proposal, approved_work_item_id=work_item_id, revision=proposal.revision + 1)
         return self.store.compare_and_set(LearningProposal, proposal.proposal_id, proposal.revision, approved) and approved or self.store.get(LearningProposal, proposal.proposal_id)
 
@@ -61,6 +100,7 @@ class LearningProposalService:
             item = self.store.get(WorkItem, work_item_id)
             if item.work_type != "learning":
                 raise LearningOwnershipError("materialization requires a dedicated learning work item")
+            self._validate_work_item_owner(proposal, item)
             if item.status not in {WorkItemStatus.READY, WorkItemStatus.RUNNING, WorkItemStatus.AWAITING_VERIFICATION, WorkItemStatus.READY_FOR_INTEGRATION, WorkItemStatus.SUCCEEDED}:
                 raise LearningOwnershipError("learning work item is not executable")
             if proposal.target_path is None:

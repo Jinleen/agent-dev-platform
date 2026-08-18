@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from enum import StrEnum
@@ -215,6 +215,17 @@ class SQLiteControlPlaneStore(SQLiteAdminMixin, SQLiteIdempotencyMixin):
             column = filter_columns[key]
             if value is None:
                 clauses.append(f"{column} IS NULL")
+            elif isinstance(value, (tuple, list, set, frozenset)):
+                values = tuple(
+                    item.value if isinstance(item, StrEnum) else item
+                    for item in value
+                )
+                if not values:
+                    return []
+                clauses.append(
+                    f"{column} IN ({','.join('?' for _ in values)})"
+                )
+                parameters.extend(values)
             else:
                 clauses.append(f"{column} = ?")
                 parameters.append(value.value if isinstance(value, StrEnum) else value)
@@ -226,6 +237,30 @@ class SQLiteControlPlaneStore(SQLiteAdminMixin, SQLiteIdempotencyMixin):
         with self._lock:
             rows = self._connect().execute(query, tuple(parameters)).fetchall()
         return [_snapshot_from_json(entity_type, str(row["payload_json"])) for row in rows]
+
+    def get_many(
+        self, entity_type: type[SnapshotT], entity_ids: Iterable[str]
+    ) -> list[SnapshotT]:
+        """Load a bounded caller-selected set in batches, without table scans."""
+
+        spec = self._spec_for(entity_type)
+        identifiers = tuple(dict.fromkeys(str(item) for item in entity_ids))
+        snapshots: list[SnapshotT] = []
+        with self._lock:
+            connection = self._connect()
+            for offset in range(0, len(identifiers), 500):
+                batch = identifiers[offset : offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = connection.execute(
+                    f"SELECT payload_json FROM {spec.table} "
+                    f"WHERE entity_id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                snapshots.extend(
+                    _snapshot_from_json(entity_type, str(row["payload_json"]))
+                    for row in rows
+                )
+        return snapshots
 
     def events_page(self, *, page_size: int, after_event_id: str | None = None) -> list[Event]:
         """Fetch a bounded event page in append order."""

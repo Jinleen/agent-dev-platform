@@ -6,6 +6,7 @@ import hashlib
 import json
 import subprocess
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 from agent_dev_platform.control_plane.models import sanitize_repository_locator
@@ -100,6 +101,8 @@ class WorkspaceDiscovery:
         max_depth: int = 32,
         max_repositories: int = 128,
         max_scan_bytes: int = 64 * 1024 * 1024,
+        max_directories: int = 10_000,
+        max_entries: int = 100_000,
         allowed_root: str | Path | None = None,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
@@ -109,6 +112,8 @@ class WorkspaceDiscovery:
         self.max_depth = max(0, int(max_depth))
         self.max_repositories = max(1, int(max_repositories))
         self.max_scan_bytes = max(1, int(max_scan_bytes))
+        self.max_directories = max(1, int(max_directories))
+        self.max_entries = max(1, int(max_entries))
         if allowed_root is not None:
             authorized = Path(allowed_root).expanduser().resolve()
             if not self.root.is_relative_to(authorized):
@@ -116,12 +121,16 @@ class WorkspaceDiscovery:
         if self.root.name.lower() in _SENSITIVE_ROOT_DIRS:
             raise ValueError("workspace root is a sensitive directory")
         self._scanned_bytes = 0
+        self._visited_directories = 0
+        self._visited_entries = 0
+        self._diagnostics: set[str] = set()
 
     def discover(self) -> DiscoveryResult:
+        self._scanned_bytes = 0
+        self._visited_directories = 0
+        self._visited_entries = 0
+        self._diagnostics.clear()
         repository_paths = self._repository_paths()
-        repository_dirs = {
-            path: tuple(self._repository_dirs(path)) for path in repository_paths
-        }
         repositories = tuple(
             self._repository(path, self._parent_repository(path, repository_paths))
             for path in repository_paths
@@ -129,20 +138,20 @@ class WorkspaceDiscovery:
         projects = tuple(
             project
             for path in repository_paths
-            for project in self._projects(path, repository_dirs[path])
+            for project in self._projects(path, self._repository_dirs(path))
         )
-        documents, diagnostics = self._documents(repository_paths, repository_dirs)
+        documents, diagnostics = self._documents(repository_paths)
         return DiscoveryResult(
             root=str(self.root),
             repositories=repositories,
             projects=projects,
             documents=documents,
-            diagnostics=diagnostics,
+            diagnostics=tuple(sorted(set(diagnostics) | self._diagnostics)),
         )
 
     def _repository_paths(self) -> tuple[Path, ...]:
         paths: list[Path] = []
-        for candidate in (self.root, *self._workspace_dirs(self.root)):
+        for candidate in chain((self.root,), self._workspace_dirs(self.root)):
             if (
                 (candidate / ".git").is_dir() or (candidate / ".git").is_file()
             ) and self._is_git_worktree(candidate):
@@ -155,12 +164,14 @@ class WorkspaceDiscovery:
         stack = [path]
         while stack:
             current = stack.pop()
+            if not self._enter_directory():
+                return
             if current != path:
                 yield current
             if len(current.relative_to(path).parts) >= self.max_depth:
                 continue
             try:
-                children = sorted(current.iterdir(), key=lambda item: item.name)
+                children = self._bounded_entries(current)
             except OSError:
                 continue
             children = [
@@ -176,12 +187,14 @@ class WorkspaceDiscovery:
         stack = [repository]
         while stack:
             current = stack.pop()
+            if not self._enter_directory():
+                return
             if current != repository:
                 yield current
             if len(current.relative_to(repository).parts) >= self.max_depth:
                 continue
             try:
-                children = sorted(current.iterdir(), key=lambda item: item.name)
+                children = self._bounded_entries(current)
             except OSError:
                 continue
             filtered = []
@@ -290,13 +303,12 @@ class WorkspaceDiscovery:
     def _documents(
         self,
         repositories: tuple[Path, ...],
-        repository_dirs: dict[Path, tuple[Path, ...]],
     ):
         documents: list[DiscoveredDocument] = []
         diagnostics: list[str] = []
         for repository in repositories:
             for path in self._repository_files(
-                repository, repository_dirs[repository]
+                repository, self._repository_dirs(repository)
             ):
                 try:
                     file_size = path.stat().st_size
@@ -329,8 +341,10 @@ class WorkspaceDiscovery:
                             f"skipped oversized document: {self._relative(path)}"
                         )
                         continue
-                    raw = path.read_bytes()
-                    content_hash = hashlib.sha256(raw).hexdigest()
+                    with path.open("rb") as stream:
+                        content_hash = hashlib.file_digest(
+                            stream, "sha256"
+                        ).hexdigest()
                     revision = content_hash
                 except OSError:
                     diagnostics.append(
@@ -362,6 +376,23 @@ class WorkspaceDiscovery:
             tuple(sorted(diagnostics)),
         )
 
+    def _enter_directory(self) -> bool:
+        if self._visited_directories >= self.max_directories:
+            self._diagnostics.add("discovery directory budget exhausted")
+            return False
+        self._visited_directories += 1
+        return True
+
+    def _bounded_entries(self, directory: Path) -> list[Path]:
+        entries: list[Path] = []
+        for entry in directory.iterdir():
+            if self._visited_entries >= self.max_entries:
+                self._diagnostics.add("discovery entry budget exhausted")
+                break
+            self._visited_entries += 1
+            entries.append(entry)
+        return sorted(entries, key=lambda item: item.name)
+
     def _is_submodule(self, path: Path, parent: Path) -> bool:
         parent_relative = path.relative_to(parent).as_posix()
         output = self._git(parent, "ls-files", "--stage", "--", parent_relative)
@@ -374,17 +405,20 @@ class WorkspaceDiscovery:
     @staticmethod
     def _manifest_identity(path: Path) -> tuple[str | None, str | None]:
         try:
-            content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            with path.open("rb") as stream:
+                content_hash = hashlib.file_digest(
+                    stream, "sha256"
+                ).hexdigest()
         except OSError:
             return None, None
         return content_hash, content_hash
 
     def _repository_files(
-        self, repository: Path, repository_dirs: tuple[Path, ...]
+        self, repository: Path, repository_dirs
     ):
-        for directory in (repository, *repository_dirs):
+        for directory in chain((repository,), repository_dirs):
             try:
-                entries = sorted(directory.iterdir(), key=lambda item: item.name)
+                entries = self._bounded_entries(directory)
             except OSError:
                 continue
             for entry in entries:

@@ -106,6 +106,28 @@ class IntegratorTests(unittest.TestCase):
             self.integrator.integrate(self._request(wrong, contract))
         self.assertEqual(ctx.exception.code, "producer_mismatch")
 
+    def test_patch_path_parser_includes_quoted_git_paths(self) -> None:
+        patch = (
+            "diff --git a/src/app.txt b/src/app.txt\n"
+            "--- a/src/app.txt\n"
+            "+++ b/src/app.txt\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+            'diff --git "a/outside.txt" "b/outside.txt"\n'
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            '+++ "b/outside.txt"\n'
+            "@@ -0,0 +1 @@\n"
+            "+outside\n"
+        ).encode()
+
+        paths = self.integrator._patch_paths(patch)
+        self.assertEqual(paths, ("src/app.txt", "outside.txt"))
+        with self.assertRaises(IntegrationFailure) as raised:
+            self.integrator._validate_scopes(paths, ("src",))
+        self.assertEqual(raised.exception.code, "scope_violation")
+
     def test_stale_base_and_conflict_are_structured(self) -> None:
         contract = self._contract(base="0" * 40)
         self.store.save(contract)
@@ -141,6 +163,43 @@ class IntegratorTests(unittest.TestCase):
             with self.assertRaises(IntegrationFailure) as ctx:
                 self.integrator.integrate(request)
         self.assertEqual(ctx.exception.code, "git_timeout")
+
+    def test_integration_rejects_nonzero_frozen_base_restore(self) -> None:
+        contract = self._contract()
+        artifact = self._patch_artifact(base=contract.base_revision)
+        request = self._request(artifact, contract)
+        original = Integrator._run_git
+
+        def fail_reset(command, **kwargs):
+            if command[-3:] == ["reset", "--hard", "HEAD"]:
+                return subprocess.CompletedProcess(
+                    command, 1, stdout="", stderr="reset failed"
+                )
+            return original(command, **kwargs)
+
+        with patch.object(Integrator, "_run_git", side_effect=fail_reset):
+            with self.assertRaises(IntegrationFailure) as ctx:
+                self.integrator.integrate(request)
+
+        self.assertEqual(ctx.exception.code, "checkout_restore_failed")
+        self.assertNotEqual(ctx.exception.result, None)
+        self.assertEqual(ctx.exception.result.status, IntegrationStatus.REJECTED)
+
+    def test_integration_removes_ignored_worker_files_before_applying_patch(self) -> None:
+        contract = self._contract()
+        artifact = self._patch_artifact(base=contract.base_revision)
+        request = self._request(artifact, contract)
+        checkout = Path(request.checkout.absolute_path)
+        (checkout / ".gitignore").write_text("worker-output/\n", encoding="utf-8")
+        ignored = checkout / "worker-output" / "secret.bin"
+        ignored.parent.mkdir()
+        ignored.write_bytes(b"worker-only input")
+
+        result = self.integrator.integrate(request)
+
+        self.assertEqual(result.status, IntegrationStatus.APPLIED)
+        self.assertFalse(ignored.exists())
+        self.assertFalse((checkout / ".gitignore").exists())
 
     def test_dependency_base_ignores_failed_candidate_when_one_commit_is_valid(self) -> None:
         contract = TaskContract(
@@ -204,6 +263,100 @@ class IntegratorTests(unittest.TestCase):
             status=IntegrationStatus.COMMITTED,
         ))
         self.assertEqual(self.integrator._resolve_base_sha(contract), "sha-local")
+
+    def test_integration_base_dependency_is_validated_without_content_lookup(self) -> None:
+        contract = TaskContract(
+            repository_id="repo_1",
+            project_id="project_1",
+            contract_id="contract_downstream_base",
+            base_source="integration:contract_upstream_base",
+            dependencies=("contract_upstream_base",),
+            allowed_write_scopes=("src",),
+            acceptance_criteria=("pass",),
+            output_contract={"format": "patch"},
+        )
+        self.store.save(IntegrationResult(
+            integration_result_id="integration_upstream_base",
+            source_contract_id="contract_upstream_base",
+            repository_id="repo_1",
+            tree_hash="tree-upstream-base",
+            commit_sha="sha-upstream-base",
+            status=IntegrationStatus.COMMITTED,
+        ))
+        dependency = Artifact(
+            artifact_id="integration-base-upstream",
+            kind="integration-base",
+            hash="sha-upstream-base",
+            uri="integration://contract_upstream_base",
+            base_sha="sha-upstream-base",
+            metadata={
+                "dependency_id": "contract_upstream_base",
+                "repository_id": "repo_1",
+                "commit_sha": "sha-upstream-base",
+            },
+        )
+
+        self.integrator._validate_dependencies(
+            IntegrationRequest(
+                repository_id="repo_1",
+                contract=contract,
+                attempt_id="attempt-unused",
+                artifact=dependency,
+                checkout=object(),
+                source_path=self.repo_path,
+                fencing_token=self.token,
+            ),
+            (dependency,),
+        )
+
+    def test_integration_base_and_content_can_share_one_dependency(self) -> None:
+        contract = TaskContract(
+            repository_id="repo_1",
+            project_id="project_1",
+            contract_id="contract_downstream_content",
+            base_source="integration:contract_upstream_content",
+            dependencies=("contract_upstream_content",),
+            allowed_write_scopes=("src",),
+            acceptance_criteria=("pass",),
+            output_contract={"format": "patch"},
+        )
+        self.store.save(IntegrationResult(
+            integration_result_id="integration_upstream_content",
+            source_contract_id="contract_upstream_content",
+            repository_id="repo_1",
+            tree_hash="tree-upstream-content",
+            commit_sha="sha-upstream-content",
+            status=IntegrationStatus.COMMITTED,
+        ))
+        integration_base = Artifact(
+            kind="integration-base",
+            hash="sha-upstream-content",
+            uri="integration://contract_upstream_content",
+            base_sha="sha-upstream-content",
+            metadata={
+                "dependency_id": "contract_upstream_content",
+                "repository_id": "repo_1",
+                "commit_sha": "sha-upstream-content",
+            },
+        )
+        content = self.artifacts.put_bytes(
+            kind="dependency-output",
+            content=b"result",
+            metadata={"dependency_id": "contract_upstream_content"},
+        )
+        request = IntegrationRequest(
+            repository_id="repo_1",
+            contract=contract,
+            attempt_id="attempt-unused",
+            artifact=content,
+            checkout=object(),
+            source_path=self.repo_path,
+            fencing_token=self.token,
+        )
+
+        self.integrator._validate_dependencies(
+            request, (content, integration_base)
+        )
 
     def test_git_inspector_timeout_is_reported_as_git_timeout(self) -> None:
         contract = self._contract()
@@ -291,6 +444,50 @@ class IntegratorTests(unittest.TestCase):
         self.assertEqual(recovered.status, IntegrationStatus.COMMITTED)
         self.assertTrue(recovered.commit_sha)
         self.assertEqual(self.store.get(__import__("agent_dev_platform.control_plane.models", fromlist=["ApprovalGrant"]).ApprovalGrant, grant.grant_id).status.value, "consumed")
+
+    def test_reconciliation_pages_are_bounded_and_skip_unbound_approvals(self) -> None:
+        for identifier, grant_id in (
+            ("integration-a", None),
+            ("integration-b", None),
+            ("integration-c", "grant-c"),
+        ):
+            binding = ({
+                "approval_grant_id": grant_id,
+                "approval_principal": "operator",
+                "approval_resource": "repo:repo_1",
+                "approval_parameters": {"message": "commit"},
+                "approval_scope": ("src",),
+            } if grant_id is not None else {})
+            self.store.save(IntegrationResult(
+                integration_result_id=identifier,
+                repository_id="repo_1",
+                tree_hash=f"tree-{identifier}",
+                base_sha="base",
+                source_contract_id="contract_1",
+                checkout_id="checkout-1",
+                source_attempt_id="attempt_1",
+                status=IntegrationStatus.AWAITING_APPROVAL,
+                **binding,
+            ))
+
+        with patch.object(
+            self.integrator,
+            "_reconcile_commit",
+            return_value={
+                "integration_result_id": "integration-c",
+                "status": "committed",
+            },
+        ) as reconcile:
+            first = self.integrator.reconcile_commits(
+                fencing_token=self.token, page_size=2, bound_only=True
+            )
+            second = self.integrator.reconcile_commits(
+                fencing_token=self.token, page_size=2, bound_only=True
+            )
+
+        self.assertEqual(first, ())
+        self.assertEqual(second[0]["integration_result_id"], "integration-c")
+        reconcile.assert_called_once()
 
     def test_sqlite_finalize_failure_preserves_git_commit_for_reconciliation(self) -> None:
         contract = self._contract()

@@ -13,6 +13,7 @@ import sys
 import uuid
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import urlencode
 
 from .cli import read_token, validate_endpoint, request_json
 from .daemon import DaemonEndpoint
@@ -37,9 +38,13 @@ class MCPBridge:
         if name == "capabilities":
             return request_json(self.endpoint, self.token, "GET", "/v1/capabilities")
         if name == "events":
-            if "page_size" not in arguments and "cursor" not in arguments:
-                return request_json(self.endpoint, self.token, "GET", "/v1/events")
-            return request_json(self.endpoint, self.token, "POST", "/v1/commands", {"action": "events", **arguments})
+            query = urlencode([
+                (key, arguments[key])
+                for key in ("page_size", "cursor")
+                if key in arguments
+            ])
+            path = "/v1/events" + (f"?{query}" if query else "")
+            return request_json(self.endpoint, self.token, "GET", path)
         if name == "run_status":
             run_id = arguments.get("run_id")
             if not isinstance(run_id, str) or not run_id.strip():
@@ -63,8 +68,15 @@ class MCPBridge:
                 continue
             tools.append({
                 "name": name,
-                "description": f"Agent Dev control-plane action: {name}",
-                "inputSchema": {"type": "object", "additionalProperties": True},
+                "description": str(
+                    actions[name].get(
+                        "description", f"Agent Dev control-plane action: {name}"
+                    )
+                ),
+                "inputSchema": actions[name].get(
+                    "input_schema",
+                    {"type": "object", "additionalProperties": False},
+                ),
             })
         tools.extend([
             {

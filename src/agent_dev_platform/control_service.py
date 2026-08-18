@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
+import copy
 import hashlib
 import json
 import base64
@@ -26,16 +27,29 @@ from agent_dev_platform.control_plane.coordinator import (
 )
 from agent_dev_platform.control_plane.scheduler import Scheduler
 from agent_dev_platform.control_plane.models import (
-    Attempt, AttemptStatus, Artifact, Checkout, ContextBundle, ContextSource, Event, Handoff,
-    InstructionManifest, ProjectBinding, ProjectCapsuleSnapshot,
-    ProviderExecutionIdentity, Run, TaskContract, WorkItem, WorkItemStatus, Workspace,
+    ApprovalGrant, Attempt, AttemptStatus, Artifact, Checkout, ContextBundle, ContextSource, Event, Handoff,
+    InstructionManifest, IntegrationResult, IntegrationStatus, Lease, ProjectBinding, ProjectCapsuleSnapshot,
+    ProviderExecutionIdentity, Repository, Run, TaskContract, WorkItem, WorkItemStatus, Workspace,
 )
+from agent_dev_platform.control_plane.models import Project as ControlPlaneProject
 from agent_dev_platform.workspace.discovery import WorkspaceDiscovery
 from agent_dev_platform.workspace.registry import WorkspaceRegistry
 from agent_dev_platform.workspace.context import (
     MAX_CONTEXT_ARTIFACTS as CONTEXT_ARTIFACT_LIMIT,
 )
 from agent_dev_platform.control_plane.store import ControlPlaneStore
+from agent_dev_platform.control_plane.action_contracts import (
+    ACTION_CONTRACTS,
+    ACTION_CONTRACT_VERSION,
+    READ_ACTION_NAMES,
+    validate_action_input,
+)
+from agent_dev_platform.control_plane.limits import (
+    MAX_CONTRACT_DEPENDENCIES,
+    MAX_ITEM_DEPENDENCIES,
+    MAX_RUN_CONTRACTS,
+    MAX_RUN_ITEMS,
+)
 from agent_dev_platform.integrations.feishu import MemoryFeishuClient
 from agent_dev_platform.models import Project, TestResult, TestResultStatus
 from agent_dev_platform.execution.approvals import ApprovalService
@@ -60,12 +74,35 @@ class CommandIdRequired(CommandError):
     code = "command_id_required"
 
 
+class ActionSchemaError(CommandError):
+    code = "invalid_request"
+
+
 class RevisionConflict(CommandError):
     code = "revision_conflict"
 
 
 class StateConflict(CommandError):
     code = "state_conflict"
+
+
+class IntegrationCommandError(CommandError):
+    """Public integration error that preserves domain code and retry class."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        http_status: int,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        if not code or not 400 <= int(http_status) <= 599:
+            raise ValueError("integration error code and HTTP status are invalid")
+        self.code = code
+        self.http_status = int(http_status)
+        self.details = dict(details or {})
 
 
 class CommandNotFound(KeyError):
@@ -85,12 +122,11 @@ class ControlService:
     checkout_manager: Any = None
     provider_max_runtime_seconds: float = 3600.0
     artifact_store: Any = None
+    verification_scripts_dir: Path | None = None
+    integrator: Any = None
 
-    READ_ACTIONS: ClassVar[frozenset[str]] = frozenset({"health", "capabilities", "events", "run_status", "workspace_discover", "workspace_export", "context_get", "run_items", "artifacts", "handoffs", "dag", "blockers", "resource_audit", "experiment_environment"})
-    MUTATING_ACTIONS: ClassVar[frozenset[str]] = frozenset({
-        "workspace_register", "run_create", "run_start", "run_pause", "run_resume",
-        "run_cancel", "run_freeze", "run_stage_complete", "work_item_retry", "approval_request", "workspace_rebind", "workspace_import", "capsule_refresh", "context_compile", "worker_start", "experiment_record", "learning_create", "learning_approve", "learning_materialize",
-    })
+    READ_ACTIONS: ClassVar[frozenset[str]] = READ_ACTION_NAMES
+    MUTATING_ACTIONS: ClassVar[frozenset[str]] = frozenset(ACTION_CONTRACTS) - READ_ACTION_NAMES
     CACHEABLE_READ_ACTIONS: ClassVar[frozenset[str]] = frozenset({"health", "events"})
     MAX_CONTEXT_ARTIFACTS: ClassVar[int] = CONTEXT_ARTIFACT_LIMIT
 
@@ -152,6 +188,9 @@ class ControlService:
             feishu=feishu,
             control_plane_store=control_plane_store,
             discovery_options=dict(discovery_options or {}),
+            verification_scripts_dir=Path(scripts_dir).expanduser().resolve(
+                strict=False
+            ),
         )
 
     def execute_command(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -168,6 +207,10 @@ class ControlService:
         command_id = str(payload.get("command_id", ""))
         if action in self.MUTATING_ACTIONS and not command_id:
             raise CommandIdRequired("command_id is required for mutating commands")
+        try:
+            validate_action_input(action, payload)
+        except ValueError as exc:
+            raise ActionSchemaError(str(exc)) from exc
         if command_id and (action in self.MUTATING_ACTIONS or action in self.CACHEABLE_READ_ACTIONS):
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             if action == "worker_start":
@@ -195,6 +238,52 @@ class ControlService:
                     return self._recover_worker_start_command(
                         command_id, digest, pending.intent, payload
                     )
+            if action in {"integration_apply", "verification_run", "integration_commit"}:
+                intent = {
+                    "action": action,
+                    "fencing_token": self.fencing_token,
+                }
+                if action in {"integration_apply", "verification_run"}:
+                    intent["work_item_id"] = str(
+                        self._required(payload, "work_item_id")
+                    )
+                if action == "integration_apply":
+                    intent.update({
+                        "attempt_id": str(self._required(payload, "attempt_id")),
+                        "checkout_id": str(self._required(payload, "checkout_id")),
+                        "artifact_id": str(self._required(payload, "artifact_id")),
+                    })
+                elif action == "verification_run":
+                    intent["integration_result_id"] = str(
+                        self._required(payload, "integration_result_id")
+                    )
+                else:
+                    intent.update({
+                        "integration_result_id": str(
+                            self._required(payload, "integration_result_id")
+                        ),
+                        "grant_id": str(self._required(payload, "grant_id")),
+                    })
+                try:
+                    return store.execute_staged_idempotent_value(  # type: ignore[attr-defined]
+                        command_id,
+                        digest,
+                        intent,
+                        lambda: self._execute_command_once(payload),
+                    )
+                except IdempotentCommandInProgress as exc:
+                    raise StateConflict(
+                        f"{action} command is pending reconciliation: {command_id}"
+                    ) from exc
+                except BaseException:
+                    # Control has returned from the synchronous Git/test
+                    # operation, so no external work remains in flight.  A
+                    # process crash instead leaves the durable Pending intent
+                    # for explicit reconciliation and never replays blindly.
+                    store.fail_staged_idempotent_value(  # type: ignore[attr-defined]
+                        command_id, digest
+                    )
+                    raise
             return store.execute_idempotent_value(command_id, digest, lambda: self._execute_command_once(payload))  # type: ignore[attr-defined]
         return self._execute_command_once(payload)
 
@@ -437,6 +526,45 @@ class ControlService:
         encoded = {"scope": {"action": action, **dict(scope or {})}, "after": after, "issued_at": int(time.time())}
         return base64.urlsafe_b64encode(json.dumps(encoded, sort_keys=True, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
 
+    def _snapshot_page(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        action: str,
+        entity_type: type[Any],
+        id_attribute: str,
+        response_key: str,
+        filters: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        store = self.control_plane_store
+        assert store is not None
+        normalized_filters = dict(filters or {})
+        scope = dict(normalized_filters)
+        page_size, after = self._page_cursor(payload, action=action, scope=scope)
+        if after is not None:
+            try:
+                anchor = store.get(entity_type, after)
+            except KeyError as exc:
+                raise CommandError("invalid cursor") from exc
+            if any(getattr(anchor, key, object()) != value for key, value in normalized_filters.items()):
+                raise CommandError("invalid cursor")
+        snapshots = store.query_page(  # type: ignore[attr-defined]
+            entity_type,
+            page_size=page_size,
+            after_entity_id=after,
+            filters=normalized_filters,
+        )
+        selected = snapshots[:page_size]
+        return {
+            response_key: [snapshot.to_dict() for snapshot in selected],
+            "next_cursor": self._next_page_cursor(
+                action=action,
+                scope=scope,
+                after=getattr(selected[-1], id_attribute) if selected else None,
+                has_more=len(snapshots) > page_size,
+            ),
+        }
+
     def _execute_command_once(self, payload: dict[str, Any]) -> dict[str, Any]:
         action = str(payload.get("action", "")).strip()
         store = self.control_plane_store
@@ -453,6 +581,52 @@ class ControlService:
             selected = events[:page_size]
             next_cursor = self._next_page_cursor(action=action, scope={}, after=selected[-1].event_id if selected else None, has_more=len(events) > page_size)
             return {"events": [event.to_dict() for event in selected], "next_cursor": next_cursor}
+        if action == "workspace_list":
+            return self._snapshot_page(
+                payload,
+                action=action,
+                entity_type=Workspace,
+                id_attribute="workspace_id",
+                response_key="workspaces",
+            )
+        if action == "project_list":
+            repository_id = payload.get("repository_id")
+            filters = (
+                {"repository_id": str(repository_id)}
+                if repository_id is not None
+                else {}
+            )
+            return self._snapshot_page(
+                payload,
+                action=action,
+                entity_type=ControlPlaneProject,
+                id_attribute="project_id",
+                response_key="projects",
+                filters=filters,
+            )
+        if action == "run_list":
+            workspace_id = payload.get("workspace_id")
+            filters = (
+                {"workspace_id": str(workspace_id)}
+                if workspace_id is not None
+                else {}
+            )
+            return self._snapshot_page(
+                payload,
+                action=action,
+                entity_type=Run,
+                id_attribute="run_id",
+                response_key="runs",
+                filters=filters,
+            )
+        if action == "context_list":
+            return self._snapshot_page(
+                payload,
+                action=action,
+                entity_type=ContextBundle,
+                id_attribute="bundle_id",
+                response_key="contexts",
+            )
         if action == "run_items":
             run_id = str(self._required(payload, "run_id"))
             try:
@@ -492,21 +666,59 @@ class ControlService:
                 store.get(Run, run_id)
             except KeyError as exc:
                 raise CommandNotFound(str(exc)) from exc
-            items = store.query(WorkItem, filters={"run_id": run_id})
-            item_by_id = {item.work_item_id: item for item in items}
+            scope = {"run_id": run_id}
+            page_size, after = self._page_cursor(
+                payload, action=action, scope=scope
+            )
+            if after is not None:
+                try:
+                    anchor = store.get(WorkItem, after)
+                except KeyError as exc:
+                    raise CommandError("invalid cursor") from exc
+                if anchor.run_id != run_id:
+                    raise CommandError("invalid cursor")
+            filters: dict[str, Any] = {"run_id": run_id}
+            if action == "blockers":
+                filters["status"] = (
+                    WorkItemStatus.BLOCKED,
+                    WorkItemStatus.PENDING,
+                    WorkItemStatus.RETRYABLE,
+                )
+            items = store.query_page(  # type: ignore[attr-defined]
+                WorkItem,
+                page_size=page_size,
+                after_entity_id=after,
+                filters=filters,
+            )
+            selected = items[:page_size]
+            dependency_ids = {
+                dependency_id
+                for item in selected
+                for dependency_id in item.dependencies
+            }
+            dependencies_by_id = {
+                item.work_item_id: item
+                for item in store.get_many(WorkItem, dependency_ids)  # type: ignore[attr-defined]
+            }
             nodes = []
-            for item in items:
+            for item in selected:
                 dependencies = []
                 for dependency_id in item.dependencies:
-                    dependency = item_by_id.get(dependency_id)
-                    if dependency is None:
+                    dependency = dependencies_by_id.get(dependency_id)
+                    if dependency is None or dependency.run_id != run_id:
                         raise StateConflict(f"work item dependency is outside run: {dependency_id}")
                     dependencies.append({"work_item_id": dependency_id, "status": dependency.status.value})
                 node = {"work_item_id": item.work_item_id, "title": item.title, "status": item.status.value, "dependencies": dependencies}
-                if action == "dag" or item.status in {WorkItemStatus.BLOCKED, WorkItemStatus.PENDING, WorkItemStatus.RETRYABLE}:
-                    nodes.append(node)
-            page = self._page(payload, action=action, items=nodes, key="work_item_id", scope={"run_id": run_id})
-            return {action: page["items"], "next_cursor": page["next_cursor"]}
+                nodes.append(node)
+            return {
+                action: nodes,
+                "next_cursor": self._next_page_cursor(
+                    action=action,
+                    scope=scope,
+                    after=selected[-1].work_item_id if selected else None,
+                    has_more=len(items) > page_size,
+                ),
+            }
         if action == "artifacts":
             from agent_dev_platform.control_plane.models import Artifact
             page_size, after = self._page_cursor(payload, action=action, scope={})
@@ -646,10 +858,48 @@ class ControlService:
             discovery = WorkspaceDiscovery(str(self._required(payload, "root")), **(self.discovery_options or {})).discover()
             project_id = str(self._required(payload, "project_id"))
             project = store.get(__import__("agent_dev_platform.control_plane.models", fromlist=["Project"]).Project, project_id)
-            discovered = next((item for item in discovery.projects if item.relative_path == project.relative_root), None)
-            if discovered is None:
+            repository_snapshot = store.get(Repository, project.repository_id)
+            repository_candidates = [
+                item
+                for item in discovery.repositories
+                if repository_snapshot.fingerprint
+                and item.repository_fingerprint == repository_snapshot.fingerprint
+            ]
+            if not repository_candidates:
+                binding_paths = {
+                    Path(binding.absolute_path).expanduser().resolve()
+                    for binding in store.query(
+                        ProjectBinding,
+                        filters={
+                            "project_id": project.project_id,
+                            "repository_id": project.repository_id,
+                        },
+                    )
+                }
+                repository_candidates = [
+                    item
+                    for item in discovery.repositories
+                    if Path(item.absolute_path).expanduser().resolve() in binding_paths
+                ]
+            repository_paths = {item.relative_path for item in repository_candidates}
+            discovered_candidates = [
+                item
+                for item in discovery.projects
+                if item.repository_path in repository_paths
+                and item.relative_path == project.relative_root
+            ]
+            if not discovered_candidates:
                 raise CommandNotFound(f"project not found in discovery: {project_id}")
-            repository = next(item for item in discovery.repositories if item.relative_path == discovered.repository_path)
+            if len(discovered_candidates) != 1:
+                raise StateConflict(
+                    f"project discovery identity is ambiguous: {project_id}"
+                )
+            discovered = discovered_candidates[0]
+            repository = next(
+                item
+                for item in repository_candidates
+                if item.relative_path == discovered.repository_path
+            )
             capsule = ProjectCapsule.refresh(project_id=project_id, repository_id=project.repository_id, repository_root=repository.absolute_path, relative_root=project.relative_root, documents=discovery.documents, repository_path=discovered.repository_path, manifest_kind=discovered.manifest_kind, manifest_path=discovered.manifest_path, manifest_hash=discovered.manifest_hash, manifest_revision=discovered.manifest_revision)
             snapshot = ProjectCapsuleSnapshot(
                 project_id=capsule.project_id,
@@ -670,6 +920,12 @@ class ControlService:
             return self._get_context(payload)
         if action == "worker_start":
             return self._start_worker(payload)
+        if action == "integration_apply":
+            return self._apply_integration(payload)
+        if action == "verification_run":
+            return self._run_verification(payload)
+        if action == "integration_commit":
+            return self._commit_integration(payload)
         if action == "experiment_environment":
             from agent_dev_platform.execution.experiments import (
                 ExperimentValidationError,
@@ -818,7 +1074,11 @@ class ControlService:
         return bundle
 
     def _load_canonical_context_bundle(
-        self, payload: Mapping[str, Any], contract: TaskContract
+        self,
+        payload: Mapping[str, Any],
+        contract: TaskContract,
+        *,
+        run_id: str,
     ) -> ContextBundle:
         """Load only a daemon-materialized context snapshot for execution.
 
@@ -893,7 +1153,9 @@ class ControlService:
                 raise StateConflict("context bundle artifact provenance is not persisted") from exc
             if persisted_artifact != artifact:
                 raise StateConflict("context bundle artifact provenance drifted")
-            self._validate_artifact_provenance(artifact, contract)
+            self._validate_artifact_provenance(
+                artifact, contract, run_id=run_id
+            )
         bundle.validate()
         return bundle
 
@@ -968,7 +1230,7 @@ class ControlService:
         except KeyError as exc:
             raise CommandNotFound(str(exc)) from exc
         artifacts = self._canonical_artifact_refs(
-            payload.get("artifact_refs", ()), contract
+            payload.get("artifact_refs", ()), contract, run_id=run.run_id
         )
         try:
             capsule = ProjectCapsule.from_snapshot(snapshot)
@@ -998,15 +1260,17 @@ class ControlService:
         }
 
     def _get_context(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        _, _, contract = self._context_contract(payload)
-        bundle = self._load_canonical_context_bundle(payload, contract)
+        run, _, contract = self._context_contract(payload)
+        bundle = self._load_canonical_context_bundle(
+            payload, contract, run_id=run.run_id
+        )
         return {
             "context_bundle": bundle.to_dict(),
             "reference": {"bundle_id": bundle.bundle_id, "revision": bundle.revision},
         }
 
     def _canonical_artifact_refs(
-        self, raw_refs: Any, contract: TaskContract
+        self, raw_refs: Any, contract: TaskContract, *, run_id: str
     ) -> tuple[Artifact, ...]:
         store = self.control_plane_store
         assert store is not None
@@ -1041,12 +1305,14 @@ class ControlService:
                 raise RevisionConflict(
                     f"artifact hash is {artifact.hash}, expected {expected_hash}"
                 )
-            self._validate_artifact_provenance(artifact, contract)
+            self._validate_artifact_provenance(
+                artifact, contract, run_id=run_id
+            )
             artifacts.append(artifact)
         return tuple(artifacts)
 
     def _validate_artifact_provenance(
-        self, artifact: Artifact, contract: TaskContract
+        self, artifact: Artifact, contract: TaskContract, *, run_id: str
     ) -> None:
         store = self.control_plane_store
         assert store is not None
@@ -1063,7 +1329,7 @@ class ControlService:
         if dependency_id is not None and dependency_id not in contract.dependencies:
             raise StateConflict("artifact dependency is not declared by task contract")
         if not artifact.producer_attempt_id:
-            return
+            raise StateConflict("artifact producer attempt is missing")
         try:
             attempt = store.get(Attempt, artifact.producer_attempt_id)
         except KeyError as exc:
@@ -1073,6 +1339,415 @@ class ControlService:
             or artifact not in attempt.output_artifacts
         ):
             raise StateConflict("artifact producer provenance is not accepted")
+        try:
+            producer_item = store.get(WorkItem, attempt.work_item_id)
+            producer_contract = store.get(
+                TaskContract, producer_item.task_contract_id
+            )
+        except KeyError as exc:
+            raise StateConflict("artifact producer contract is not persisted") from exc
+        if producer_contract.contract_id not in contract.dependencies:
+            raise StateConflict(
+                "artifact producer dependency is not declared by task contract"
+            )
+        if (
+            dependency_id is not None
+            and dependency_id != producer_contract.contract_id
+        ):
+            raise StateConflict(
+                "artifact dependency metadata does not match producer contract"
+            )
+        if (
+            producer_contract.repository_id != contract.repository_id
+            or producer_contract.project_id != contract.project_id
+        ):
+            raise StateConflict("artifact producer belongs to a different project")
+        if producer_item.run_id != run_id:
+            raise StateConflict("artifact producer does not belong to the current run")
+        if producer_contract.base_revision is not None:
+            producer_base_sha = producer_contract.base_revision
+        else:
+            if self.coordinator is None:
+                raise StateConflict("artifact producer base cannot be materialized")
+            try:
+                producer_base_sha = self.coordinator.materialized_base_sha(
+                    producer_contract
+                )
+            except ValueError as exc:
+                raise StateConflict(
+                    "artifact producer base cannot be materialized"
+                ) from exc
+        if not artifact.base_sha or artifact.base_sha != producer_base_sha:
+            raise StateConflict("artifact base does not match producer task contract")
+
+    def _apply_integration(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        store = self.control_plane_store
+        if (
+            store is None
+            or self.checkout_manager is None
+            or self.artifact_store is None
+            or self.fencing_token is None
+            or self.integrator is None
+        ):
+            raise CommandError("integration is not configured on this daemon")
+        work_item_id = str(self._required(payload, "work_item_id"))
+        attempt_id = str(self._required(payload, "attempt_id"))
+        item = store.get(WorkItem, work_item_id)
+        if item.status is not WorkItemStatus.AWAITING_VERIFICATION:
+            raise StateConflict("integration_apply requires awaiting verification")
+        attempt = store.get(Attempt, attempt_id)
+        if (
+            attempt.work_item_id != item.work_item_id
+            or attempt.status is not AttemptStatus.OUTPUT_ACCEPTED
+        ):
+            raise StateConflict("integration attempt is not accepted for work item")
+        contract = store.get(TaskContract, item.task_contract_id)
+        artifact_id = str(self._required(payload, "artifact_id"))
+        artifact = store.get(Artifact, artifact_id)
+        expected_hash = str(self._required(payload, "artifact_hash"))
+        if artifact.hash != expected_hash:
+            raise RevisionConflict(
+                f"artifact hash is {artifact.hash}, expected {expected_hash}"
+            )
+        if not any(
+            output.artifact_id == artifact.artifact_id
+            and output.hash == artifact.hash
+            for output in attempt.output_artifacts
+        ):
+            raise StateConflict("integration artifact is not an accepted output")
+        checkout_id = str(self._required(payload, "checkout_id"))
+        checkout = store.get(Checkout, checkout_id)
+        if checkout.revision != int(self._required(payload, "checkout_revision")):
+            raise RevisionConflict(
+                f"Checkout revision is {checkout.revision}, expected {payload['checkout_revision']}"
+            )
+        if (
+            checkout.work_item_id != item.work_item_id
+            or checkout.repository_id != contract.repository_id
+            or checkout.project_id != contract.project_id
+        ):
+            raise StateConflict("integration checkout does not match task contract")
+        if not item.run_id:
+            raise StateConflict("integration work item is not attached to a run")
+        run = store.get(Run, item.run_id)
+        bindings = store.query_page(  # type: ignore[attr-defined]
+            ProjectBinding,
+            page_size=1,
+            filters={
+                "workspace_id": run.workspace_id,
+                "project_id": contract.project_id,
+                "repository_id": contract.repository_id,
+            },
+        )
+        if len(bindings) != 1:
+            raise StateConflict("integration source binding is missing or ambiguous")
+        dependency_artifacts: tuple[Artifact, ...] = ()
+        if contract.dependencies:
+            leases = store.query(
+                Lease,
+                filters={"attempt_id": attempt.attempt_id},
+            )
+            bundles = [
+                lease.context_bundle for lease in leases if lease.context_bundle
+            ]
+            if len(bundles) != 1:
+                raise StateConflict(
+                    "integration context bundle is missing or ambiguous"
+                )
+            dependency_artifacts = tuple(
+                input_artifact
+                for input_artifact in bundles[0].input_artifacts
+                if (
+                    input_artifact.metadata.get("dependency_id")
+                    or input_artifact.metadata.get("source_contract_id")
+                )
+                in contract.dependencies
+            )
+        from agent_dev_platform.execution.integrator import (
+            IntegrationFailure,
+            IntegrationRequest,
+        )
+        try:
+            result = self.integrator.integrate(IntegrationRequest(
+                repository_id=contract.repository_id,
+                contract=contract,
+                attempt_id=attempt.attempt_id,
+                artifact=artifact,
+                checkout=checkout,
+                source_path=Path(bindings[0].absolute_path),
+                fencing_token=self.fencing_token,
+                dependency_artifacts=dependency_artifacts,
+            ))
+        except IntegrationFailure as exc:
+            raise self._integration_command_error(exc) from exc
+        return result.to_dict()
+
+    def _run_verification(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        store = self.control_plane_store
+        if (
+            store is None
+            or self.coordinator is None
+            or self.checkout_manager is None
+            or self.artifact_store is None
+            or self.verification_scripts_dir is None
+            or self.integrator is None
+        ):
+            raise CommandError("verification is not configured on this daemon")
+        work_item_id = str(self._required(payload, "work_item_id"))
+        item = store.get(WorkItem, work_item_id)
+        if item.status is not WorkItemStatus.AWAITING_VERIFICATION:
+            raise StateConflict("verification_run requires awaiting verification")
+        contract = store.get(TaskContract, item.task_contract_id)
+        integration_id = str(self._required(payload, "integration_result_id"))
+        integration = store.get(IntegrationResult, integration_id)
+        if (
+            integration.status is not IntegrationStatus.APPLIED
+            or integration.source_contract_id != contract.contract_id
+            or integration.repository_id != contract.repository_id
+            or integration.source_attempt_id is None
+            or integration.checkout_id is None
+        ):
+            raise StateConflict("verification integration does not match work item")
+        attempt = store.get(Attempt, integration.source_attempt_id)
+        if attempt.work_item_id != item.work_item_id:
+            raise StateConflict("verification attempt does not match work item")
+        checkout = store.get(Checkout, integration.checkout_id)
+        raw_commands = self._required(payload, "command_ids")
+        raw_checks = self._required(payload, "completion_checks")
+        if not isinstance(raw_commands, (list, tuple)) or not all(
+            isinstance(value, str) and value for value in raw_commands
+        ):
+            raise CommandError("command_ids must be a non-empty string array")
+        if not isinstance(raw_checks, (list, tuple)) or not all(
+            isinstance(value, str) and value for value in raw_checks
+        ):
+            raise CommandError("completion_checks must be a non-empty string array")
+        from agent_dev_platform.execution.verification import (
+            ReviewGate,
+            VerificationPipeline,
+            VerificationRequest,
+        )
+
+        review = self._load_review_gate(
+            payload,
+            run_id=item.run_id,
+            work_item=item,
+            implementation_attempt=attempt,
+            integration=integration,
+            contract=contract,
+        )
+
+        pipeline = VerificationPipeline(
+            self.verification_scripts_dir, self.artifact_store
+        )
+        try:
+            result = pipeline.run(VerificationRequest(
+                checkout_path=Path(checkout.absolute_path),
+                command_ids=tuple(raw_commands),
+                review=review,
+                completion_checks=tuple(raw_checks),
+                timeout_seconds=int(payload.get("timeout_seconds", 900)),
+                integration=integration,
+                contract=contract,
+                allowed_checkout_root=self.checkout_manager.checkout_root,
+                checkout_id=checkout.checkout_id,
+            ))
+        except ValueError as exc:
+            raise CommandError(str(exc)) from exc
+        updated_item = item
+        updated_integration = integration
+        if result.passed:
+            try:
+                updated_integration = self.integrator.await_approval(
+                    integration,
+                    verification_evidence=result.evidence,
+                    fencing_token=self.fencing_token,
+                )
+            except Exception as exc:
+                from agent_dev_platform.execution.integrator import IntegrationFailure
+                if isinstance(exc, IntegrationFailure):
+                    raise self._integration_command_error(exc) from exc
+                raise
+            updated_item = self.coordinator.mark_integration_succeeded(
+                item.work_item_id,
+                updated_integration,
+                verification_evidence_digest=result.evidence.hash,
+            )
+        return {
+            "passed": result.passed,
+            "blockers": list(result.blockers),
+            "evidence": result.evidence.to_dict(),
+            "work_item": updated_item.to_dict(),
+            "integration_result": updated_integration.to_dict(),
+        }
+
+    def _commit_integration(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        store = self.control_plane_store
+        if store is None or self.integrator is None or self.fencing_token is None:
+            raise CommandError("integration is not configured on this daemon")
+        integration_id = str(self._required(payload, "integration_result_id"))
+        integration = store.get(IntegrationResult, integration_id)
+        expected_revision = int(self._required(payload, "integration_revision"))
+        if integration.revision != expected_revision:
+            raise RevisionConflict(
+                f"IntegrationResult revision is {integration.revision}, expected {expected_revision}"
+            )
+        if (
+            integration.status is not IntegrationStatus.AWAITING_APPROVAL
+            or not integration.source_attempt_id
+            or not integration.verification_evidence_digest
+        ):
+            raise StateConflict("integration result is not awaiting an approved commit")
+        try:
+            attempt = store.get(Attempt, integration.source_attempt_id)
+            item = store.get(WorkItem, attempt.work_item_id)
+            contract = store.get(TaskContract, item.task_contract_id)
+            grant = store.get(ApprovalGrant, str(self._required(payload, "grant_id")))
+        except KeyError as exc:
+            raise CommandNotFound(str(exc)) from exc
+        message = str(self._required(payload, "message"))
+        from agent_dev_platform.execution.integrator import CommitRequest, IntegrationFailure
+        approvals = ApprovalService(
+            store, trusted_operators=set(self.trusted_operators)
+        )
+        try:
+            committed = self.integrator.commit(
+                CommitRequest(
+                    integration=integration,
+                    contract=contract,
+                    principal=grant.principal,
+                    grant_id=grant.grant_id,
+                    parameters=dict(grant.parameters),
+                    scope=tuple(grant.scope),
+                    verification_evidence_digest=integration.verification_evidence_digest,
+                    message=message,
+                    fencing_token=self.fencing_token,
+                ),
+                approvals,
+            )
+        except IntegrationFailure as exc:
+            raise self._integration_command_error(exc) from exc
+        return committed.to_dict()
+
+    @staticmethod
+    def _integration_command_error(exc: Exception) -> IntegrationCommandError:
+        code = str(getattr(exc, "code", "integration_failed"))
+        conflict_codes = {
+            "conflict", "base_mismatch", "stale_fencing", "checkout_changed",
+            "checkout_not_active", "integration_changed", "approval_denied",
+            "approval_binding_mismatch", "integration_not_commit_ready",
+        }
+        retryable_codes = {
+            "repository_lock_timeout", "persistence_failed",
+            "commit_finalize_failed",
+        }
+        status = (
+            409 if code in conflict_codes
+            else 503 if code in retryable_codes
+            else 504 if code == "git_timeout"
+            else 400
+        )
+        details: dict[str, Any] = {}
+        result = getattr(exc, "result", None)
+        if result is not None:
+            details["integration_result"] = result.to_dict()
+        return IntegrationCommandError(
+            code, str(exc), http_status=status, details=details
+        )
+
+    def _load_review_gate(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        run_id: str | None,
+        work_item: WorkItem,
+        implementation_attempt: Attempt,
+        integration: IntegrationResult,
+        contract: TaskContract,
+    ):
+        from agent_dev_platform.execution.verification import ReviewGate
+        from agent_dev_platform.workspace.artifacts import ArtifactIntegrityError
+
+        if "review_findings" in payload:
+            raise CommandError(
+                "review_findings is caller-owned; provide a persisted review artifact"
+            )
+        if run_id is None:
+            raise StateConflict("verification work item is not bound to a run")
+        store = self.control_plane_store
+        artifact_store = self.artifact_store
+        assert store is not None and artifact_store is not None
+        artifact_id = str(self._required(payload, "review_artifact_id"))
+        expected_hash = str(self._required(payload, "review_artifact_hash"))
+        try:
+            artifact = store.get(Artifact, artifact_id)
+        except KeyError as exc:
+            raise CommandNotFound(f"Artifact not found: {artifact_id}") from exc
+        if artifact.hash != expected_hash:
+            raise RevisionConflict(
+                f"review artifact hash is {artifact.hash}, expected {expected_hash}"
+            )
+        if artifact.kind != "review-report" or not artifact.producer_attempt_id:
+            raise StateConflict("review evidence is not a produced review report")
+        try:
+            review_attempt = store.get(Attempt, artifact.producer_attempt_id)
+            review_item = store.get(WorkItem, review_attempt.work_item_id)
+            review_contract = store.get(TaskContract, review_item.task_contract_id)
+        except KeyError as exc:
+            raise StateConflict("review producer provenance is incomplete") from exc
+        if (
+            review_attempt.status is not AttemptStatus.OUTPUT_ACCEPTED
+            or artifact not in review_attempt.output_artifacts
+            or review_item.run_id != run_id
+            or review_item.work_type != "review"
+            or review_contract.repository_id != contract.repository_id
+            or review_contract.project_id != contract.project_id
+            or review_contract.output_contract.get("format") != "review-report/v1"
+        ):
+            raise StateConflict("review producer provenance is not accepted")
+        expected_binding = {
+            "run_id": run_id,
+            "work_item_id": work_item.work_item_id,
+            "integration_result_id": integration.integration_result_id,
+            "repository_id": integration.repository_id,
+            "tree_hash": integration.tree_hash,
+            "source_contract_id": contract.contract_id,
+            "source_attempt_id": implementation_attempt.attempt_id,
+            "contract_revision": contract.revision,
+            "base_sha": integration.base_sha,
+        }
+        if any(
+            artifact.metadata.get(name) != value
+            for name, value in expected_binding.items()
+        ):
+            raise StateConflict("review artifact binding does not match integration")
+        try:
+            report = json.loads(artifact_store.get(artifact).decode("utf-8"))
+        except (ArtifactIntegrityError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise StateConflict("review artifact content is invalid") from exc
+        if not isinstance(report, Mapping) or set(report) != {
+            "schema_version", "findings"
+        }:
+            raise StateConflict("review artifact schema is invalid")
+        if report.get("schema_version") != "review-report/v1":
+            raise StateConflict("review artifact schema version is unsupported")
+        raw_findings = report.get("findings")
+        if not isinstance(raw_findings, list):
+            raise StateConflict("review artifact findings must be an array")
+        findings: list[tuple[str, str]] = []
+        for finding in raw_findings:
+            if not isinstance(finding, Mapping) or set(finding) != {
+                "severity", "message"
+            }:
+                raise StateConflict("review artifact finding schema is invalid")
+            severity = finding.get("severity")
+            message = finding.get("message")
+            if severity not in {"P0", "P1", "P2", "P3"} or not isinstance(
+                message, str
+            ) or not message.strip():
+                raise StateConflict("review artifact finding value is invalid")
+            findings.append((str(severity), message))
+        return ReviewGate(findings=tuple(findings))
 
     def _start_worker(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self.coordinator is None or self.checkout_manager is None or self.provider_resolver is None:
@@ -1088,8 +1763,10 @@ class ControlService:
         if item.run_id != run_id:
             raise CommandError("work item does not belong to run")
         contract = self.control_plane_store.get(TaskContract, item.task_contract_id)  # type: ignore[union-attr]
-        repository = self.control_plane_store.get(__import__("agent_dev_platform.control_plane.models", fromlist=["Repository"]).Repository, contract.repository_id)  # type: ignore[union-attr]
-        bundle = self._load_canonical_context_bundle(payload, contract)
+        repository = self.control_plane_store.get(Repository, contract.repository_id)  # type: ignore[union-attr]
+        bundle = self._load_canonical_context_bundle(
+            payload, contract, run_id=run_id
+        )
         try:
             materialized_base_sha = self.coordinator.materialized_base_sha(contract)
         except ValueError as exc:
@@ -1181,14 +1858,31 @@ class ControlService:
         return {"status": "ok", "component": "control-service"}
 
     def capabilities(self) -> dict[str, Any]:
+        actions = {}
+        for action in sorted(self.READ_ACTIONS | self.MUTATING_ACTIONS):
+            contract = ACTION_CONTRACTS[action]
+            actions[action] = {
+                "read_only": action in self.READ_ACTIONS,
+                "requires_command_id": action in self.MUTATING_ACTIONS,
+                "supports_cursor": action in {
+                    "events", "workspace_list", "project_list", "run_list",
+                    "context_list", "run_items", "artifacts", "handoffs",
+                    "dag", "blockers",
+                },
+                **copy.deepcopy(contract),
+            }
         return {
             "schema_version": "control-plane-capabilities/v1",
-            "actions": {
-                **{action: {"read_only": True, "supports_cursor": action in {"events", "run_items", "artifacts", "handoffs", "dag", "blockers"}} for action in sorted(self.READ_ACTIONS)},
-                **{action: {"read_only": False, "requires_command_id": True} for action in sorted(self.MUTATING_ACTIONS)},
-            },
+            "action_contract_version": ACTION_CONTRACT_VERSION,
+            "actions": actions,
             "cursor": {"page_size_min": 1, "page_size_max": 200, "ttl_seconds": 900, "sort": "stable_entity_id"},
-            "limits": {"context_artifact_refs_max": self.MAX_CONTEXT_ARTIFACTS},
+            "limits": {
+                "context_artifact_refs_max": self.MAX_CONTEXT_ARTIFACTS,
+                "run_contracts_max": MAX_RUN_CONTRACTS,
+                "run_items_max": MAX_RUN_ITEMS,
+                "contract_dependencies_max": MAX_CONTRACT_DEPENDENCIES,
+                "item_dependencies_max": MAX_ITEM_DEPENDENCIES,
+            },
             "authorization": {"loopback": True, "bearer_token": True, "mcp_grant_issuance": False},
         }
 

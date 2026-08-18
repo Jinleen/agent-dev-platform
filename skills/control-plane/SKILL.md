@@ -12,6 +12,12 @@ The daemon owns
 durable state outside the Plugin directory, so reinstalling or removing this
 Plugin does not remove projects, SQLite state or Artifact content.
 
+In a new session, first call `workspace_list`, `project_list`, `run_list`, and
+`context_list` to discover persisted control-plane state. Use the returned
+stable IDs with `workspace_export`, `run_items`, and `context_get`; do not ask
+the operator to repeat IDs that the daemon already stores. `project_list` can
+filter by `repository_id`, and `run_list` can filter by `workspace_id`.
+
 Before starting a write Run, confirm the target Workspace, Repository/Project,
 base revision, allowed write scope, verification commands and Commit approval
 boundary. Workers share structured Context, TaskContract, Artifact and Handoff
@@ -26,5 +32,9 @@ and artifact provenance, then claims a Lease and provisions an isolated
 Checkout before invoking the Provider. Never submit caller-authored Context
 sources, trust labels, manifests, or artifacts to `worker-start`.
 
-The bridge cannot start or stop the daemon, issue grants, push, open PRs, or
-merge. Use the local CLI for daemon lifecycle and explicit operator approval.
+After verification passes, inspect the persisted `awaiting_approval`
+IntegrationResult and create an exact `approval_request`. The bridge cannot
+start or stop the daemon or issue grants; use the local interactive CLI for
+that explicit operator decision. Once the Grant exists, the bridge may call
+`integration_commit` with only the IntegrationResult identity/revision, Grant
+ID and approved message. It still cannot push, open PRs, or merge.

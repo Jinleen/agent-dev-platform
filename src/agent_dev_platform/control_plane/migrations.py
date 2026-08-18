@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS work_items_run_idx ON work_items(run_id, entity_id);
+CREATE INDEX IF NOT EXISTS work_items_run_status_idx ON work_items(run_id, status, entity_id);
 CREATE TABLE IF NOT EXISTS instruction_manifests (
     entity_id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL,
@@ -281,6 +282,7 @@ MIGRATION_7 = ""
 
 # Cover stable entity ordering for bounded collection pages.
 MIGRATION_8 = ""
+MIGRATION_9 = ""
 
 MIGRATIONS = (
     (1, MIGRATION_1),
@@ -291,6 +293,7 @@ MIGRATIONS = (
     (6, MIGRATION_6),
     (7, MIGRATION_7),
     (8, MIGRATION_8),
+    (9, MIGRATION_9),
 )
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -340,6 +343,8 @@ def apply_migrations(
                 _ensure_query_projections(connection)
             if version == 8:
                 _ensure_pagination_indexes(connection)
+            if version == 9:
+                _ensure_dag_indexes(connection)
             connection.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now().isoformat()),
@@ -446,6 +451,15 @@ def _ensure_pagination_indexes(connection: sqlite3.Connection) -> None:
         connection.execute("DROP INDEX IF EXISTS handoffs_attempt_idx")
         connection.execute(
             "CREATE INDEX handoffs_attempt_idx ON handoffs(attempt_id, entity_id)"
+        )
+
+
+def _ensure_dag_indexes(connection: sqlite3.Connection) -> None:
+    if _table_exists(connection, "work_items"):
+        connection.execute("DROP INDEX IF EXISTS work_items_run_status_idx")
+        connection.execute(
+            "CREATE INDEX work_items_run_status_idx "
+            "ON work_items(run_id, status, entity_id)"
         )
 
 
