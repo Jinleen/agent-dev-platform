@@ -78,6 +78,28 @@ class ContextCompilerTests(unittest.TestCase):
         self.assertEqual(len(capsules), 1)
         self.assertEqual(capsules[0].digest, bundle.capsule_digest)
 
+    def test_rejects_more_than_the_persisted_artifact_limit(self) -> None:
+        artifacts = tuple(
+            Artifact(
+                artifact_id=f"artifact-{index}",
+                kind="input",
+                hash=f"hash-{index}",
+                uri=f"content://artifact-{index}",
+            )
+            for index in range(65)
+        )
+
+        with self.assertRaisesRegex(ValueError, "at most 64"):
+            ContextCompiler().compile(
+                project_id="project_qml",
+                global_policies=(),
+                workspace_contract={},
+                repository_constraints={},
+                capsule=self._capsule(),
+                task_contract=self._contract(),
+                dependency_artifacts=artifacts,
+            )
+
     def test_capsule_rehydrates_only_from_matching_persisted_snapshot(self) -> None:
         capsule = self._capsule()
         snapshot = ProjectCapsuleSnapshot(

@@ -32,6 +32,9 @@ from agent_dev_platform.control_plane.models import (
 )
 from agent_dev_platform.workspace.discovery import WorkspaceDiscovery
 from agent_dev_platform.workspace.registry import WorkspaceRegistry
+from agent_dev_platform.workspace.context import (
+    MAX_CONTEXT_ARTIFACTS as CONTEXT_ARTIFACT_LIMIT,
+)
 from agent_dev_platform.control_plane.store import ControlPlaneStore
 from agent_dev_platform.integrations.feishu import MemoryFeishuClient
 from agent_dev_platform.models import Project, TestResult, TestResultStatus
@@ -89,6 +92,7 @@ class ControlService:
         "run_cancel", "run_freeze", "run_stage_complete", "work_item_retry", "approval_request", "workspace_rebind", "workspace_import", "capsule_refresh", "context_compile", "worker_start", "experiment_record", "learning_create", "learning_approve", "learning_materialize",
     })
     CACHEABLE_READ_ACTIONS: ClassVar[frozenset[str]] = frozenset({"health", "events"})
+    MAX_CONTEXT_ARTIFACTS: ClassVar[int] = CONTEXT_ARTIFACT_LIMIT
 
     def activate_daemon(self, instance_id: str, epoch: str, *, artifact_store: Any = None) -> int:
         if self.control_plane_store is None or not hasattr(self.control_plane_store, "activate_daemon"):
@@ -796,14 +800,17 @@ class ControlService:
             raise StateConflict("context bundle capsule is not bound to the current project")
         if not bundle.capsule_revision or not bundle.capsule_digest:
             raise StateConflict("context bundle capsule provenance is incomplete")
-        capsules = store.query(ProjectCapsuleSnapshot, filters={"project_id": contract.project_id})
-        if not any(
-            capsule.project_id == contract.project_id
-            and capsule.repository_id == contract.repository_id
-            and capsule.revision == bundle.capsule_revision
-            and capsule.digest == bundle.capsule_digest
-            for capsule in capsules
-        ):
+        capsules = store.query_page(  # type: ignore[attr-defined]
+            ProjectCapsuleSnapshot,
+            page_size=1,
+            filters={
+                "project_id": contract.project_id,
+                "repository_id": contract.repository_id,
+                "revision": bundle.capsule_revision,
+                "digest": bundle.capsule_digest,
+            },
+        )
+        if len(capsules) != 1:
             raise StateConflict("context bundle capsule snapshot is not persisted")
         try:
             persisted_manifest = store.get(InstructionManifest, bundle.instruction_manifest.manifest_id)
@@ -811,6 +818,8 @@ class ControlService:
             raise StateConflict("context bundle instruction manifest is not persisted") from exc
         if persisted_manifest != bundle.instruction_manifest:
             raise StateConflict("context bundle instruction manifest provenance drifted")
+        if len(bundle.input_artifacts) > self.MAX_CONTEXT_ARTIFACTS:
+            raise StateConflict("context bundle exceeds the artifact reference limit")
         for artifact in bundle.input_artifacts:
             try:
                 persisted_artifact = store.get(Artifact, artifact.artifact_id)
@@ -913,6 +922,7 @@ class ControlService:
                 capsule=capsule,
                 task_contract=contract,
                 dependency_artifacts=artifacts,
+                capsule_snapshot=snapshot,
             )
         except ValueError as exc:
             raise StateConflict(f"canonical context inputs are invalid: {exc}") from exc
@@ -938,6 +948,10 @@ class ControlService:
             raw_refs, (tuple, list)
         ):
             raise CommandError("artifact_refs must be an array")
+        if len(raw_refs) > self.MAX_CONTEXT_ARTIFACTS:
+            raise CommandError(
+                f"artifact_refs accepts at most {self.MAX_CONTEXT_ARTIFACTS} entries"
+            )
         artifacts: list[Artifact] = []
         seen: set[str] = set()
         for raw_ref in raw_refs:
@@ -1108,6 +1122,7 @@ class ControlService:
                 **{action: {"read_only": False, "requires_command_id": True} for action in sorted(self.MUTATING_ACTIONS)},
             },
             "cursor": {"page_size_min": 1, "page_size_max": 200, "ttl_seconds": 900, "sort": "stable_entity_id"},
+            "limits": {"context_artifact_refs_max": self.MAX_CONTEXT_ARTIFACTS},
             "authorization": {"loopback": True, "bearer_token": True, "mcp_grant_issuance": False},
         }
 

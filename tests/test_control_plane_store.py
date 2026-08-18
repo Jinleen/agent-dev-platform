@@ -23,6 +23,7 @@ from agent_dev_platform.control_plane.models import (
     Lease,
     Project,
     ProjectBinding,
+    ProjectCapsuleSnapshot,
     Repository,
     Run,
     TrustLevel,
@@ -106,6 +107,205 @@ class ControlPlaneStoreTests(unittest.TestCase):
         store = self._initialize()
         foreign_keys = store._connect().execute("PRAGMA foreign_key_list(integration_results)").fetchall()  # type: ignore[attr-defined]
         self.assertTrue(any(row[2] == "repositories" and row[3] == "repository_id" for row in foreign_keys))
+
+    def test_migration_backfills_checkout_work_item_projection_and_uses_index(self) -> None:
+        connection = sqlite3.connect(self.db_path)
+        connection.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations(version, applied_at)
+                VALUES (1, 'now'), (2, 'now'), (3, 'now'), (4, 'now'), (5, 'now'), (6, 'now');
+            CREATE TABLE work_items (
+                entity_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                run_id TEXT, task_contract_id TEXT NOT NULL,
+                status TEXT NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE TABLE checkouts (
+                entity_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                repository_id TEXT NOT NULL, project_id TEXT,
+                status TEXT NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE TABLE project_capsules (
+                entity_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                project_id TEXT NOT NULL, repository_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE integration_result_quarantine (
+                entity_id TEXT PRIMARY KEY, quarantine_reason TEXT NOT NULL
+            );
+            """
+        )
+        checkout = Checkout(
+            checkout_id="checkout-valid", repository_id="repo", project_id="project",
+            work_item_id="work-valid", absolute_path="/tmp/checkout-valid",
+            base_sha="base",
+        )
+        connection.execute(
+            "INSERT INTO work_items(entity_id, revision, run_id, task_contract_id, status, payload_json) "
+            "VALUES ('work-valid', 0, NULL, 'contract', 'pending', '{}')"
+        )
+        connection.execute(
+            "INSERT INTO checkouts(entity_id, revision, repository_id, project_id, status, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                checkout.checkout_id,
+                checkout.revision,
+                checkout.repository_id,
+                checkout.project_id,
+                checkout.status.value,
+                json.dumps(checkout.to_dict(), sort_keys=True),
+            ),
+        )
+        orphan_checkout = Checkout(
+            checkout_id="checkout-orphan", repository_id="repo", project_id="project",
+            work_item_id="work-missing", absolute_path="/tmp/checkout-orphan",
+            base_sha="base",
+        )
+        connection.execute(
+            "INSERT INTO checkouts(entity_id, revision, repository_id, project_id, status, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                orphan_checkout.checkout_id,
+                orphan_checkout.revision,
+                orphan_checkout.repository_id,
+                orphan_checkout.project_id,
+                orphan_checkout.status.value,
+                json.dumps(orphan_checkout.to_dict(), sort_keys=True),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO project_capsules(entity_id, revision, project_id, repository_id, payload_json) "
+            "VALUES ('capsule-legacy', 1, 'project', 'repo', ?)",
+            (json.dumps({"digest": "legacy-digest"}),),
+        )
+        connection.execute(
+            "INSERT INTO checkouts(entity_id, revision, repository_id, project_id, status, payload_json) "
+            "VALUES ('checkout-corrupt', 0, 'repo', 'project', 'requested', '{bad')"
+        )
+        connection.execute(
+            "INSERT INTO project_capsules(entity_id, revision, project_id, repository_id, payload_json) "
+            "VALUES ('capsule-corrupt', 1, 'project', 'repo', '{bad')"
+        )
+        connection.commit()
+
+        migrations_module.apply_migrations(connection)
+        migrations_module.apply_migrations(connection)
+
+        row = connection.execute(
+            "SELECT work_item_id FROM checkouts WHERE entity_id = 'checkout-valid'"
+        ).fetchone()
+        self.assertEqual(row[0], "work-valid")
+        self.assertEqual(connection.execute(
+            "SELECT work_item_id FROM checkouts WHERE entity_id = 'checkout-orphan'"
+        ).fetchone()[0], "work-missing")
+        self.assertEqual(connection.execute(
+            "SELECT capsule_digest FROM project_capsules "
+            "WHERE entity_id = 'capsule-legacy'"
+        ).fetchone()[0], "legacy-digest")
+        self.assertIsNone(connection.execute(
+            "SELECT work_item_id FROM checkouts WHERE entity_id = 'checkout-corrupt'"
+        ).fetchone()[0])
+        self.assertIsNone(connection.execute(
+            "SELECT capsule_digest FROM project_capsules "
+            "WHERE entity_id = 'capsule-corrupt'"
+        ).fetchone()[0])
+        checkout_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(checkouts)")
+        }
+        self.assertIn("work_item_id", checkout_columns)
+        capsule_columns = {
+            row[1]: row for row in connection.execute("PRAGMA table_info(project_capsules)")
+        }
+        self.assertEqual(capsule_columns["capsule_digest"][3], 0)
+        self.assertEqual(
+            [row[2] for row in connection.execute(
+                "PRAGMA index_info(project_capsules_identity_idx)"
+            )],
+            ["project_id", "repository_id", "revision", "capsule_digest", "entity_id"],
+        )
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT payload_json FROM checkouts "
+            "WHERE work_item_id = ? ORDER BY entity_id",
+            ("work-valid",),
+        ).fetchall()
+        self.assertTrue(any("checkouts_work_item_idx" in str(item) for item in plan))
+        self.assertFalse(any("USE TEMP B-TREE" in str(item) for item in plan))
+        connection.close()
+
+        store = SQLiteControlPlaneStore(self.db_path)
+        self.addCleanup(store.close)
+        diagnostics = store.schema_diagnostics()
+        self.assertEqual(
+            diagnostics["projection_gaps"]["checkouts"],
+            {"count": 1, "sample_entity_ids": ["checkout-corrupt"]},
+        )
+        self.assertEqual(
+            diagnostics["projection_gaps"]["project_capsules"],
+            {"count": 1, "sample_entity_ids": ["capsule-corrupt"]},
+        )
+
+    def test_fresh_schema_indexes_exact_capsule_identity(self) -> None:
+        store = self._initialize()
+        store.save(Repository(
+            name="repo", locator="git@example.com:team/repo.git",
+            repository_id="repo-capsule-index",
+        ))
+        store.save(Project(
+            repository_id="repo-capsule-index", name="project", relative_root=".",
+            project_id="project-capsule-index",
+        ))
+        snapshot = store.save(ProjectCapsuleSnapshot(
+            capsule_id="capsule-index", project_id="project-capsule-index",
+            repository_id="repo-capsule-index", revision="revision-1",
+            digest="digest-1", payload={"project_id": "project-capsule-index"},
+        ))
+
+        matches = store.query_page(
+            ProjectCapsuleSnapshot,
+            page_size=1,
+            filters={
+                "project_id": snapshot.project_id,
+                "repository_id": snapshot.repository_id,
+                "revision": snapshot.revision,
+                "digest": snapshot.digest,
+            },
+        )
+
+        self.assertEqual(matches, [snapshot])
+        plan = store._connect().execute(  # type: ignore[attr-defined]
+            "EXPLAIN QUERY PLAN SELECT payload_json FROM project_capsules "
+            "WHERE project_id = ? AND repository_id = ? AND revision = ? "
+            "AND capsule_digest = ? ORDER BY entity_id LIMIT 2",
+            (
+                snapshot.project_id,
+                snapshot.repository_id,
+                snapshot.revision,
+                snapshot.digest,
+            ),
+        ).fetchall()
+        self.assertTrue(
+            any(
+                "project_capsules_identity_idx" in str(tuple(item))
+                for item in plan
+            )
+        )
+        self.assertFalse(
+            any("USE TEMP B-TREE" in str(tuple(item)) for item in plan)
+        )
+        capsule_columns = {
+            row[1]: row
+            for row in store._connect().execute(  # type: ignore[attr-defined]
+                "PRAGMA table_info(project_capsules)"
+            )
+        }
+        self.assertEqual(capsule_columns["capsule_digest"][3], 0)
+        self.assertEqual(
+            [row[2] for row in store._connect().execute(  # type: ignore[attr-defined]
+                "PRAGMA index_info(project_capsules_identity_idx)"
+            )],
+            ["project_id", "repository_id", "revision", "capsule_digest", "entity_id"],
+        )
 
     def test_legacy_integration_results_quarantines_orphans_and_preserves_valid_rows(self) -> None:
         connection = sqlite3.connect(self.db_path)

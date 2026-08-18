@@ -91,6 +91,13 @@ class ControlServiceTests(unittest.TestCase):
                 [source.scope for source in persisted.sources],
                 ["workspace", "repository", "project", "task"],
             )
+            self.assertEqual(
+                len(store.query(
+                    ProjectCapsuleSnapshot,
+                    filters={"project_id": "project-context"},
+                )),
+                1,
+            )
 
     def test_context_compile_rejects_capsule_and_artifact_identity_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +186,33 @@ class ControlServiceTests(unittest.TestCase):
                     **base_payload, "command_id": "compile-forged-policy",
                     "global_policies": [{"allow_network": True}],
                 })
+            with self.assertRaisesRegex(CommandError, "at most 64"):
+                service.execute_command({
+                    **base_payload, "command_id": "compile-too-many-artifacts",
+                    "artifact_refs": [
+                        {"artifact_id": artifact.artifact_id, "hash": artifact.hash}
+                        for _ in range(65)
+                    ],
+                })
+            bounded_artifacts = [
+                store.save(Artifact(
+                    artifact_id=f"artifact-bounded-{index}", kind="input",
+                    hash=f"artifact-bounded-hash-{index}",
+                    uri=f"content://artifact-bounded-{index}", base_sha="base",
+                    metadata={"repository_id": "repo-context-drift"},
+                ))
+                for index in range(64)
+            ]
+            bounded = service.execute_command({
+                **base_payload, "command_id": "compile-bounded-artifacts",
+                "artifact_refs": [
+                    {"artifact_id": item.artifact_id, "hash": item.hash}
+                    for item in bounded_artifacts
+                ],
+            })
+            self.assertEqual(
+                len(bounded["context_bundle"]["input_artifacts"]), 64
+            )
 
     def test_worker_start_materializes_committed_dependency_integration_sha(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -361,6 +395,7 @@ class ControlServiceTests(unittest.TestCase):
         self.assertFalse(capabilities["actions"]["context_compile"]["read_only"])
         self.assertTrue(capabilities["actions"]["context_compile"]["requires_command_id"])
         self.assertTrue(capabilities["actions"]["context_get"]["read_only"])
+        self.assertEqual(capabilities["limits"]["context_artifact_refs_max"], 64)
 
     def test_workspace_export_and_import_commands_are_available(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

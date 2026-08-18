@@ -77,6 +77,45 @@ class SQLiteAdminMixin:
                         )
                     ],
                 }
+            projection_gaps: dict[str, dict[str, Any]] = {}
+            if "checkouts" in tables and "work_item_id" in {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(checkouts)")
+            }:
+                checkout_gap_where = """
+                    NOT json_valid(payload_json)
+                    OR (
+                        work_item_id IS NULL
+                        AND json_type(payload_json, '$.work_item_id') = 'text'
+                    )
+                """
+                checkout_gap_count = int(connection.execute(
+                    f"SELECT COUNT(*) FROM checkouts WHERE {checkout_gap_where}"
+                ).fetchone()[0])
+                if checkout_gap_count:
+                    checkout_gap_rows = connection.execute(
+                        f"SELECT entity_id FROM checkouts WHERE {checkout_gap_where} "
+                        "ORDER BY entity_id LIMIT 10"
+                    ).fetchall()
+                    projection_gaps["checkouts"] = {
+                        "count": checkout_gap_count,
+                        "sample_entity_ids": [str(row[0]) for row in checkout_gap_rows],
+                    }
+            if "project_capsules" in tables and "capsule_digest" in {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(project_capsules)")
+            }:
+                capsule_gap_count = int(connection.execute(
+                    "SELECT COUNT(*) FROM project_capsules WHERE capsule_digest IS NULL"
+                ).fetchone()[0])
+                if capsule_gap_count:
+                    capsule_gap_rows = connection.execute(
+                        "SELECT entity_id FROM project_capsules "
+                        "WHERE capsule_digest IS NULL ORDER BY entity_id LIMIT 10"
+                    ).fetchall()
+                    projection_gaps["project_capsules"] = {
+                        "count": capsule_gap_count,
+                        "sample_entity_ids": [str(row[0]) for row in capsule_gap_rows],
+                    }
             return {
                 "schema_version": int(version_row[0]),
                 "migration_count": int(version_row[1]),
@@ -90,6 +129,7 @@ class SQLiteAdminMixin:
                 "integrity_check": str(connection.execute("PRAGMA integrity_check").fetchone()[0]).lower(),
                 "wal_checkpoint": tuple(connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone() or ()),
                 "migration_quarantine": migration_quarantine,
+                "projection_gaps": projection_gaps,
             }
 
     def integrity_check(self, *, quick: bool = False) -> dict[str, Any]:

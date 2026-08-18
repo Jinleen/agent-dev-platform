@@ -30,6 +30,9 @@ class ContextConflict(ValueError):
     """Context inputs contain a hard policy conflict."""
 
 
+MAX_CONTEXT_ARTIFACTS = 64
+
+
 @dataclass(frozen=True)
 class ProjectCapsule:
     project_id: str
@@ -261,7 +264,12 @@ class ContextCompiler:
         capsule: ProjectCapsule,
         task_contract: TaskContract,
         dependency_artifacts: Sequence[Artifact] = (),
+        capsule_snapshot: ProjectCapsuleSnapshot | None = None,
     ) -> ContextBundle:
+        if len(dependency_artifacts) > MAX_CONTEXT_ARTIFACTS:
+            raise ValueError(
+                f"dependency_artifacts accepts at most {MAX_CONTEXT_ARTIFACTS} entries"
+            )
         capsule = capsule.for_project()
         capsule_payload = capsule.to_portable()
         capsule_digest = _digest(capsule_payload)
@@ -279,8 +287,15 @@ class ContextCompiler:
             capsule.constraints or {},
             task_contract,
         )
+        if capsule_snapshot is not None and self.store is None:
+            raise ValueError("capsule_snapshot requires a persistent context store")
         if self.store is not None:
-            self._persist_capsule(capsule, capsule_payload, capsule_digest)
+            if capsule_snapshot is None:
+                self._persist_capsule(capsule, capsule_payload, capsule_digest)
+            else:
+                self._validate_persisted_capsule(
+                    capsule_snapshot, capsule, capsule_payload, capsule_digest
+                )
         sources: list[ContextSource] = []
         for index, policy in enumerate(global_policies):
             sources.append(
@@ -356,7 +371,7 @@ class ContextCompiler:
                 if document.kind == "agent-instructions"
             },
         )
-        manifest = self._existing_manifest(manifest)
+        manifest, manifest_persisted = self._existing_manifest(manifest)
         bundle_digest = _digest(
             {
                 "sources": [source.to_dict() for source in sources],
@@ -382,7 +397,30 @@ class ContextCompiler:
             task_contract_revision=task_contract.revision,
         )
         bundle.validate()
-        return self._persist(bundle)
+        return self._persist(bundle, manifest_persisted=manifest_persisted)
+
+    def _validate_persisted_capsule(
+        self,
+        snapshot: ProjectCapsuleSnapshot,
+        capsule: ProjectCapsule,
+        payload: Mapping[str, Any],
+        digest: str,
+    ) -> None:
+        if (
+            snapshot.project_id != capsule.project_id
+            or snapshot.repository_id != capsule.repository_id
+            or snapshot.revision != capsule.revision
+            or snapshot.digest != digest
+            or _jsonable(snapshot.payload) != _jsonable(payload)
+        ):
+            raise SnapshotConflict("persisted ProjectCapsule snapshot does not match input")
+        assert self.store is not None
+        try:
+            persisted = self.store.get(ProjectCapsuleSnapshot, snapshot.capsule_id)
+        except KeyError as exc:
+            raise SnapshotConflict("ProjectCapsule snapshot is not persisted") from exc
+        if persisted != snapshot:
+            raise SnapshotConflict("ProjectCapsule snapshot provenance drifted")
 
     def _persist_capsule(
         self,
@@ -417,13 +455,13 @@ class ContextCompiler:
 
     def _existing_manifest(
         self, manifest: InstructionManifest
-    ) -> InstructionManifest:
+    ) -> tuple[InstructionManifest, bool]:
         if self.store is None:
-            return manifest
+            return manifest, False
         try:
             existing = self.store.get(InstructionManifest, manifest.manifest_id)
         except KeyError:
-            return manifest
+            return manifest, False
         if (
             existing.entries,
             existing.revision,
@@ -438,20 +476,23 @@ class ContextCompiler:
             raise SnapshotConflict(
                 f"InstructionManifest identity collision: {manifest.manifest_id}"
             )
-        return existing
+        return existing, True
 
-    def _persist(self, bundle: ContextBundle) -> ContextBundle:
+    def _persist(
+        self, bundle: ContextBundle, *, manifest_persisted: bool = False
+    ) -> ContextBundle:
         if self.store is None:
             return bundle
         with self.store.transaction():
-            try:
-                self.store.save(bundle.instruction_manifest)
-            except SnapshotConflict:
-                existing = self.store.get(
-                    InstructionManifest, bundle.instruction_manifest.manifest_id
-                )
-                if existing != bundle.instruction_manifest:
-                    raise
+            if not manifest_persisted:
+                try:
+                    self.store.save(bundle.instruction_manifest)
+                except SnapshotConflict:
+                    existing = self.store.get(
+                        InstructionManifest, bundle.instruction_manifest.manifest_id
+                    )
+                    if existing != bundle.instruction_manifest:
+                        raise
             for artifact in bundle.input_artifacts:
                 try:
                     self.store.save(artifact)

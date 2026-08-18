@@ -79,7 +79,12 @@ TYPE_BY_NAME[Event.__name__] = Event
 # this beside projection_values so writes and indexed reads share one schema
 # vocabulary even when a model field has a different storage name.
 FILTER_COLUMNS_BY_TYPE: dict[type[Snapshot], dict[str, str]] = {
-    Checkout: {"repository_id": "repository_id", "project_id": "project_id", "status": "status"},
+    Checkout: {
+        "repository_id": "repository_id",
+        "project_id": "project_id",
+        "work_item_id": "work_item_id",
+        "status": "status",
+    },
     Project: {"repository_id": "repository_id"},
     ProjectBinding: {
         "workspace_id": "workspace_id",
@@ -106,7 +111,12 @@ FILTER_COLUMNS_BY_TYPE: dict[type[Snapshot], dict[str, str]] = {
     },
     Artifact: {"hash": "content_hash", "content_hash": "content_hash"},
     IntegrationResult: {"repository_id": "repository_id", "status": "status"},
-    ProjectCapsuleSnapshot: {"project_id": "project_id", "repository_id": "repository_id"},
+    ProjectCapsuleSnapshot: {
+        "project_id": "project_id",
+        "repository_id": "repository_id",
+        "revision": "revision",
+        "digest": "capsule_digest",
+    },
     ProviderExecutionIdentity: {
         "attempt_id": "attempt_id",
         "provider_name": "provider_name",
@@ -226,7 +236,11 @@ def projection_values(snapshot: Snapshot, *, fencing_token: int | None) -> dict[
     if isinstance(snapshot, Project):
         values["repository_id"] = snapshot.repository_id
     elif isinstance(snapshot, ProjectCapsuleSnapshot):
-        values.update(project_id=snapshot.project_id, repository_id=snapshot.repository_id)
+        values.update(
+            project_id=snapshot.project_id,
+            repository_id=snapshot.repository_id,
+            capsule_digest=snapshot.digest,
+        )
     elif isinstance(snapshot, ProviderExecutionIdentity):
         values.update(
             attempt_id=snapshot.attempt_id,
@@ -247,6 +261,7 @@ def projection_values(snapshot: Snapshot, *, fencing_token: int | None) -> dict[
         values.update(
             repository_id=snapshot.repository_id,
             project_id=snapshot.project_id,
+            work_item_id=snapshot.work_item_id,
             status=snapshot.status.value,
         )
     elif isinstance(snapshot, Run):

@@ -137,19 +137,21 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-013：Checkout 的 WorkItem 查询缺少 SQLite 投影与索引
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/control_plane/_sqlite_codec.py:75`
 - **影响：** `Checkout.work_item_id` 尚未投影到 normalized column；启动失败恢复按 WorkItem 清理 Checkout 时会全表读取并反序列化，长期运行后放大重试延迟。
 - **修复方向：** 在下一版 schema migration 为 `checkouts` 增加 `work_item_id` 列与索引，回填现有 payload，并加入 `FILTER_COLUMNS_BY_TYPE` 和 projection writes。
 - **接受延期条件：** 仅允许当前小规模本地 dogfood；正式端到端部署演练前必须修复，并验证旧数据库升级、查询计划与回滚恢复。
+- **收敛证据：** schema v7 为 fresh 与既有数据库增加 nullable `checkouts.work_item_id` 查询投影和覆盖排序的 `checkouts_work_item_idx`，从有效 JSON payload 完整回填合法与孤立历史引用；该投影不施加外键，因为 CheckoutManager 合法支持 WorkItem 持久化前的预配 Checkout。codec 写入与 filter mapping 使用同一列，无法投影的损坏行会出现在 `schema_diagnostics().projection_gaps`。迁移测试覆盖 v6 合法/孤立/损坏 payload、重复迁移以及 `EXPLAIN QUERY PLAN` 命中索引且无临时排序。
 
 #### CR-U8-014：Canonical context provenance 校验存在 N+1 查询
 
-- **状态：** open
+- **状态：** closed（2026-08-18，本地有界部署）
 - **位置：** `src/agent_dev_platform/control_service.py:776`
 - **影响：** `context_get`/`worker_start` 需要读取同一 Project 的全部 Capsule revision，并按 Artifact、producer Attempt 逐条查询；大量历史 Capsule 或依赖 Artifact 会线性放大启动延迟。
 - **修复方向：** 让 `ContextBundle` 持久化 `capsule_id`，为 Capsule identity 增加复合唯一查询；为 Artifact/Attempt 提供有界 `get_many`，限制单个 bundle 的 Artifact 引用数量，并为已持久化输入提供不重复 INSERT 的 compiler 路径。
 - **接受延期条件：** 当前仅允许有界小规模 dogfood；正式部署演练前必须加入引用数量限制和规模测试，schema 变更可与 CR-U8-013 合并验证。
+- **收敛证据：** schema v7 以 fresh/upgrade 一致的 nullable 投影回填 `project_capsules.capsule_digest`，损坏历史行保留并通过 `schema_diagnostics().projection_gaps` 暴露；复合索引覆盖 Project/Repository/revision/digest 唯一性检查及 entity 排序。执行前用 `query_page(page_size=1)`（Store 实际有界读取最多两条）拒绝缺失或歧义 identity，不再加载全部历史 revision。公共 compile 复用选定的持久 Capsule，不再生成重复快照；Artifact 上限下沉到 `ContextCompiler` 并通过 capability 明示为 64，测试同时覆盖 65 条拒绝与 64 条完整编译。批量 `get_many` 仍可作为未来吞吐优化，但不再是本地部署的无界风险。
 
 ### 未升级为正式 finding 的验证项
 

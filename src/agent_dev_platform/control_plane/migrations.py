@@ -51,9 +51,12 @@ CREATE TABLE IF NOT EXISTS checkouts (
     revision INTEGER NOT NULL,
     repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
     project_id TEXT REFERENCES projects(entity_id),
+    work_item_id TEXT,
     status TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS checkouts_work_item_idx
+    ON checkouts(work_item_id, entity_id);
 CREATE TABLE IF NOT EXISTS runs (
     entity_id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL,
@@ -223,9 +226,13 @@ CREATE TABLE IF NOT EXISTS project_capsules (
     revision INTEGER NOT NULL,
     project_id TEXT NOT NULL REFERENCES projects(entity_id),
     repository_id TEXT NOT NULL REFERENCES repositories(entity_id),
+    capsule_digest TEXT,
     payload_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS project_capsules_project_idx ON project_capsules(project_id, revision);
+CREATE INDEX IF NOT EXISTS project_capsules_identity_idx
+    ON project_capsules(
+        project_id, repository_id, revision, capsule_digest, entity_id
+    );
 """
 
 MIGRATION_4 = """
@@ -265,6 +272,11 @@ CREATE INDEX IF NOT EXISTS integration_result_quarantine_reason_idx
     ON integration_result_quarantine(quarantine_reason);
 """
 
+# Normalized projections used by bounded recovery and canonical-context reads.
+# Columns are added conditionally in Python so fresh databases, which already
+# receive them in MIGRATION_1/MIGRATION_3, share the same version marker.
+MIGRATION_7 = ""
+
 MIGRATIONS = (
     (1, MIGRATION_1),
     (2, MIGRATION_2),
@@ -272,6 +284,7 @@ MIGRATIONS = (
     (4, MIGRATION_4),
     (5, MIGRATION_5),
     (6, MIGRATION_6),
+    (7, MIGRATION_7),
 )
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -317,6 +330,8 @@ def apply_migrations(
                 continue
             for statement in _migration_statements(migration):
                 connection.execute(statement)
+            if version == 7:
+                _ensure_query_projections(connection)
             connection.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now().isoformat()),
@@ -356,6 +371,61 @@ def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
     return connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
     ).fetchone() is not None
+
+
+def _column_exists(
+    connection: sqlite3.Connection, table: str, column: str
+) -> bool:
+    return any(
+        str(row[1]) == column
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    )
+
+
+def _ensure_query_projections(connection: sqlite3.Connection) -> None:
+    if _table_exists(connection, "checkouts"):
+        if not _column_exists(connection, "checkouts", "work_item_id"):
+            connection.execute(
+                "ALTER TABLE checkouts ADD COLUMN work_item_id TEXT"
+            )
+        connection.execute(
+            """
+            UPDATE checkouts
+            SET work_item_id = json_extract(payload_json, '$.work_item_id')
+            WHERE work_item_id IS NULL
+              AND CASE WHEN json_valid(payload_json)
+                  THEN json_type(payload_json, '$.work_item_id')
+                  ELSE NULL
+              END = 'text'
+            """
+        )
+        connection.execute("DROP INDEX IF EXISTS checkouts_work_item_idx")
+        connection.execute(
+            "CREATE INDEX checkouts_work_item_idx "
+            "ON checkouts(work_item_id, entity_id)"
+        )
+    if _table_exists(connection, "project_capsules"):
+        if not _column_exists(connection, "project_capsules", "capsule_digest"):
+            connection.execute(
+                "ALTER TABLE project_capsules ADD COLUMN capsule_digest TEXT"
+            )
+        connection.execute(
+            """
+            UPDATE project_capsules
+            SET capsule_digest = json_extract(payload_json, '$.digest')
+            WHERE capsule_digest IS NULL
+              AND CASE WHEN json_valid(payload_json)
+                  THEN json_type(payload_json, '$.digest')
+                  ELSE NULL
+              END = 'text'
+            """
+        )
+        connection.execute("DROP INDEX IF EXISTS project_capsules_project_idx")
+        connection.execute("DROP INDEX IF EXISTS project_capsules_identity_idx")
+        connection.execute(
+            "CREATE INDEX project_capsules_identity_idx ON project_capsules("
+            "project_id, repository_id, revision, capsule_digest, entity_id)"
+        )
 
 
 def _ensure_integration_result_foreign_key(connection: sqlite3.Connection) -> None:
