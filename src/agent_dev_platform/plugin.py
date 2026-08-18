@@ -46,6 +46,10 @@ def validate_plugin_bundle(root: str | Path) -> dict[str, Any]:
         raise PluginBundleError("plugin MCP companion is invalid JSON") from exc
     if not isinstance(companion, dict) or not isinstance(companion.get("mcpServers"), dict):
         raise PluginBundleError("plugin MCP companion must contain mcpServers")
+    server = companion["mcpServers"].get("agent-dev-platform")
+    required_env_vars = {"AGENT_DEV_DATA_DIR", "AGENT_DEV_ENDPOINT_PATH"}
+    if not isinstance(server, dict) or not isinstance(server.get("env_vars"), list) or not required_env_vars.issubset(server["env_vars"]):
+        raise PluginBundleError("plugin MCP companion must forward daemon discovery environment")
     return {"name": manifest["name"], "version": manifest["version"], "skills": [str(path.relative_to(base)) for path in skill_files], "mcp_servers": sorted(companion["mcpServers"])}
 
 

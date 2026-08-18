@@ -1,7 +1,11 @@
 {
   "mcpServers": {
     "agent-dev-platform": {
-      "command": "agent-dev-mcp"
+      "command": "agent-dev-mcp",
+      "env_vars": [
+        "AGENT_DEV_DATA_DIR",
+        "AGENT_DEV_ENDPOINT_PATH"
+      ]
     }
   }
 }
