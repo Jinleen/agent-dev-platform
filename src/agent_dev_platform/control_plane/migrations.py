@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     status TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS work_items_run_idx ON work_items(run_id);
+CREATE INDEX IF NOT EXISTS work_items_run_idx ON work_items(run_id, entity_id);
 CREATE TABLE IF NOT EXISTS instruction_manifests (
     entity_id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL,
@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS handoffs (
     status TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS handoffs_attempt_idx
+    ON handoffs(attempt_id, entity_id);
 CREATE TABLE IF NOT EXISTS integration_results (
     entity_id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL,
@@ -277,6 +279,9 @@ CREATE INDEX IF NOT EXISTS integration_result_quarantine_reason_idx
 # receive them in MIGRATION_1/MIGRATION_3, share the same version marker.
 MIGRATION_7 = ""
 
+# Cover stable entity ordering for bounded collection pages.
+MIGRATION_8 = ""
+
 MIGRATIONS = (
     (1, MIGRATION_1),
     (2, MIGRATION_2),
@@ -285,6 +290,7 @@ MIGRATIONS = (
     (5, MIGRATION_5),
     (6, MIGRATION_6),
     (7, MIGRATION_7),
+    (8, MIGRATION_8),
 )
 CURRENT_SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -332,6 +338,8 @@ def apply_migrations(
                 connection.execute(statement)
             if version == 7:
                 _ensure_query_projections(connection)
+            if version == 8:
+                _ensure_pagination_indexes(connection)
             connection.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                 (version, utc_now().isoformat()),
@@ -425,6 +433,19 @@ def _ensure_query_projections(connection: sqlite3.Connection) -> None:
         connection.execute(
             "CREATE INDEX project_capsules_identity_idx ON project_capsules("
             "project_id, repository_id, revision, capsule_digest, entity_id)"
+        )
+
+
+def _ensure_pagination_indexes(connection: sqlite3.Connection) -> None:
+    if _table_exists(connection, "work_items"):
+        connection.execute("DROP INDEX IF EXISTS work_items_run_idx")
+        connection.execute(
+            "CREATE INDEX work_items_run_idx ON work_items(run_id, entity_id)"
+        )
+    if _table_exists(connection, "handoffs"):
+        connection.execute("DROP INDEX IF EXISTS handoffs_attempt_idx")
+        connection.execute(
+            "CREATE INDEX handoffs_attempt_idx ON handoffs(attempt_id, entity_id)"
         )
 
 

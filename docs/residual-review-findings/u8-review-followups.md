@@ -121,19 +121,21 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-010：部分分页接口仍全量读取快照
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/control_service.py:405`
 - **影响：** `run_items` 和 `handoffs` 先反序列化全部匹配记录，再在内存中分页。
 - **修复方向：** 使用 SQLite `query_page()`、索引过滤和 `page_size + 1`。
 - **接受延期条件：** 明确限制单个 Run 的 WorkItem/Handoff 数量，并记录扩容前必须修复。
+- **收敛证据：** `run_items` 与 `handoffs` 统一使用 `query_page(page_size + 1)` 和作用域绑定的 cursor；续页前以主键验证 anchor 仍存在且属于同一 Run/Attempt。schema v8 将 `work_items(run_id, entity_id)` 与 `handoffs(attempt_id, entity_id)` 建成覆盖稳定排序的索引，fresh/v7 upgrade 和查询计划均有回归测试。
 
 #### CR-U8-011：README 示例将 bearer token 展开到进程参数
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `README.md:44`
 - **影响：** 在允许其他 OS 用户读取进程参数的主机上，curl argv 可能暴露 token。
 - **修复方向：** 优先使用已认证 CLI；必须使用 curl 时从 stdin 或权限受限的 header 文件读取。
 - **接受延期条件：** 仅限确认无其他本地 OS 用户且 `/proc` 已限制的开发环境，不适用于发布文档。
+- **收敛证据：** README 明确优先使用自动读取受限 token 文件的 `agent-dev` CLI；直接 HTTP 调试示例以 `umask 077` 创建临时 header 文件并通过 curl `--header @file` 读取，token 不再出现在 curl argv，且用 shell trap 清理临时文件。
 
 #### CR-U8-013：Checkout 的 WorkItem 查询缺少 SQLite 投影与索引
 
@@ -155,6 +157,6 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 ### 未升级为正式 finding 的验证项
 
-- `experiment_environment` 的非空 `command` 分支当前因缺少 `Path` 导入而触发 `NameError`；原审查提出的任意命令执行路径因此暂不可达，但该接口仍是明确缺陷。修复时必须同时移除自由格式解释器参数，改为服务端固定 tool identifier -> argv 映射，并覆盖 `python -c`、`node -e` 和绝对路径。
+- `experiment_environment` 的自由格式 `command` 已移除；公共 API 和 CLI 只接受固定 `toolchain` identifier，服务端映射为不可附加参数的版本探测 argv，并以无 shell、5 秒 timeout、仅 PATH 环境执行。回归覆盖 `python -c`、`node -e` 与绝对路径拒绝。
 - MCP 动态工具仅公开宽泛 object schema。后续应为每个 action 提供 required fields、字段类型、revision、command ID 和示例，避免 Agent 依赖猜测或源码读取。
 - IntegrationResult 表重建测试尚未注入中途 SQL 失败，不能替代真实事务回滚和恢复演练。

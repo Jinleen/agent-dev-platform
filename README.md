@@ -40,13 +40,21 @@ AGENT_DEV_HTTP_PORT=18080 PYTHONPATH=src python3 -m agent_dev_platform.http_serv
 Smoke test:
 
 ```bash
-TOKEN=$(cat ~/.agent-dev-platform/token)
-curl -sS http://127.0.0.1:18080/v1/health -H "Authorization: Bearer $TOKEN"
+(
+umask 077
+HEADER_FILE=$(mktemp)
+trap 'rm -f "$HEADER_FILE"' EXIT
+printf 'Authorization: Bearer %s\n' "$(cat ~/.agent-dev-platform/token)" > "$HEADER_FILE"
+curl -sS http://127.0.0.1:18080/v1/health --header "@$HEADER_FILE"
 curl -sS -X POST http://127.0.0.1:18080/projects \
-  -H "Authorization: Bearer $TOKEN" \
+  --header "@$HEADER_FILE" \
   -H 'Content-Type: application/json' \
   -d '{"project_id":"project_demo","name":"Demo","repo_url":"git@example.com:team/demo.git"}'
+)
 ```
+
+使用 daemon 时优先通过 `agent-dev health` 等已认证 CLI 调用；上面的 header
+临时文件仅用于直接调试 HTTP，避免把 bearer token 展开到 `curl` 的进程参数。
 
 Runtime settings:
 

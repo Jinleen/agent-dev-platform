@@ -26,7 +26,7 @@ from agent_dev_platform.control_plane.coordinator import (
 )
 from agent_dev_platform.control_plane.scheduler import Scheduler
 from agent_dev_platform.control_plane.models import (
-    Attempt, AttemptStatus, Artifact, Checkout, ContextBundle, ContextSource, Event,
+    Attempt, AttemptStatus, Artifact, Checkout, ContextBundle, ContextSource, Event, Handoff,
     InstructionManifest, ProjectBinding, ProjectCapsuleSnapshot,
     ProviderExecutionIdentity, Run, TaskContract, WorkItem, WorkItemStatus, Workspace,
 )
@@ -459,8 +459,33 @@ class ControlService:
                 store.get(Run, run_id)
             except KeyError as exc:
                 raise CommandNotFound(str(exc)) from exc
-            items = store.query(WorkItem, filters={"run_id": run_id})
-            return self._page(payload, action=action, items=items, key="work_item_id", scope={"run_id": run_id})
+            scope = {"run_id": run_id}
+            page_size, after = self._page_cursor(
+                payload, action=action, scope=scope
+            )
+            if after is not None:
+                try:
+                    anchor = store.get(WorkItem, after)
+                except KeyError as exc:
+                    raise CommandError("invalid cursor") from exc
+                if anchor.run_id != run_id:
+                    raise CommandError("invalid cursor")
+            items = store.query_page(  # type: ignore[attr-defined]
+                WorkItem,
+                page_size=page_size,
+                after_entity_id=after,
+                filters={"run_id": run_id},
+            )
+            selected = items[:page_size]
+            return {
+                "items": [item.to_dict() for item in selected],
+                "next_cursor": self._next_page_cursor(
+                    action=action,
+                    scope=scope,
+                    after=selected[-1].work_item_id if selected else None,
+                    has_more=len(items) > page_size,
+                ),
+            }
         if action in {"dag", "blockers"}:
             run_id = str(self._required(payload, "run_id"))
             try:
@@ -500,7 +525,6 @@ class ControlService:
             checkout_root = getattr(self.checkout_manager, "checkout_root", settings.checkout_root)
             return audit_resources(store=store, artifact_store=artifact_store, checkout_root=checkout_root)
         if action == "handoffs":
-            from agent_dev_platform.control_plane.models import Handoff
             attempt_id = payload.get("attempt_id")
             if attempt_id:
                 try:
@@ -508,9 +532,33 @@ class ControlService:
                 except KeyError as exc:
                     raise CommandNotFound(str(exc)) from exc
             filters = {"attempt_id": str(attempt_id)} if attempt_id else {}
-            handoffs = store.query(Handoff, filters=filters)
-            page = self._page(payload, action=action, items=handoffs, key="handoff_id", scope={"attempt_id": str(attempt_id) if attempt_id else None})
-            return {"handoffs": page["items"], "next_cursor": page["next_cursor"]}
+            scope = {"attempt_id": str(attempt_id) if attempt_id else None}
+            page_size, after = self._page_cursor(
+                payload, action=action, scope=scope
+            )
+            if after is not None:
+                try:
+                    anchor = store.get(Handoff, after)
+                except KeyError as exc:
+                    raise CommandError("invalid cursor") from exc
+                if attempt_id and anchor.attempt_id != str(attempt_id):
+                    raise CommandError("invalid cursor")
+            handoffs = store.query_page(  # type: ignore[attr-defined]
+                Handoff,
+                page_size=page_size,
+                after_entity_id=after,
+                filters=filters,
+            )
+            selected = handoffs[:page_size]
+            return {
+                "handoffs": [handoff.to_dict() for handoff in selected],
+                "next_cursor": self._next_page_cursor(
+                    action=action,
+                    scope=scope,
+                    after=selected[-1].handoff_id if selected else None,
+                    has_more=len(handoffs) > page_size,
+                ),
+            }
         if action == "run_status":
             run_id = str(self._required(payload, "run_id"))
             try:
@@ -623,8 +671,26 @@ class ControlService:
         if action == "worker_start":
             return self._start_worker(payload)
         if action == "experiment_environment":
-            from agent_dev_platform.execution.experiments import collect_benchmark_environment
-            return collect_benchmark_environment(command=payload.get("command"), dependency_lock_digest=str(payload.get("dependency_lock_digest", "unknown")))
+            from agent_dev_platform.execution.experiments import (
+                ExperimentValidationError,
+                collect_benchmark_environment,
+            )
+            if "command" in payload:
+                raise CommandError(
+                    "free-form command is not supported; use a toolchain identifier"
+                )
+            toolchain = payload.get("toolchain")
+            if toolchain is not None and not isinstance(toolchain, str):
+                raise CommandError("toolchain must be a string identifier")
+            try:
+                return collect_benchmark_environment(
+                    toolchain=toolchain,
+                    dependency_lock_digest=str(
+                        payload.get("dependency_lock_digest", "unknown")
+                    ),
+                )
+            except ExperimentValidationError as exc:
+                raise CommandError(str(exc)) from exc
         if action == "experiment_record":
             from agent_dev_platform.execution.experiments import ExperimentRegistry
             from agent_dev_platform.control_plane.models import CrossProjectExperiment, ExperimentMetric, ExperimentProvenance

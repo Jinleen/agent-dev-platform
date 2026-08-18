@@ -7,7 +7,6 @@ import platform
 import os
 import subprocess
 import sys
-import shlex
 from datetime import datetime, timezone
 
 from agent_dev_platform.control_plane.models import (
@@ -19,6 +18,18 @@ from agent_dev_platform.control_plane.sqlite_store import SQLiteControlPlaneStor
 
 class ExperimentValidationError(ValueError):
     pass
+
+
+_TOOLCHAIN_PROBES: dict[str, tuple[str, ...]] = {
+    "python": (sys.executable, "--version"),
+    "node": ("node", "--version"),
+    "cargo": ("cargo", "--version"),
+    "cmake": ("cmake", "--version"),
+    "qmake": ("qmake", "-v"),
+    "gcc": ("gcc", "--version"),
+    "g++": ("g++", "--version"),
+    "rustc": ("rustc", "--version"),
+}
 
 
 class ExperimentRegistry:
@@ -67,27 +78,37 @@ class ExperimentRegistry:
         return self.store.save(experiment)
 
 
-def collect_benchmark_environment(*, command: str | None = None, dependency_lock_digest: str = "unknown") -> dict[str, str]:
+def collect_benchmark_environment(
+    *, toolchain: str | None = None, dependency_lock_digest: str = "unknown"
+) -> dict[str, str]:
     """Collect a deterministic, non-secret environment snapshot for benchmarks."""
     cpu = platform.processor() or platform.machine() or "unknown"
-    toolchain = "unknown"
-    if command:
+    toolchain_version = "unknown"
+    if toolchain is not None:
+        if toolchain not in _TOOLCHAIN_PROBES:
+            raise ExperimentValidationError(
+                f"unsupported benchmark toolchain: {toolchain}"
+            )
         try:
-            argv = shlex.split(command)
-            allowed = {"python", "python3", "node", "cargo", "cmake", "qmake", "gcc", "g++", "rustc"}
-            if not argv or Path(argv[0]).name not in allowed or len(argv) > 4:
-                raise ValueError("benchmark toolchain command is not allowlisted")
-            probe = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False, env={"PATH": os.environ.get("PATH", "")})
-            toolchain = (probe.stdout or probe.stderr).strip().splitlines()[0][:200] if (probe.stdout or probe.stderr).strip() else "unknown"
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            toolchain = "unavailable"
+            probe = subprocess.run(
+                _TOOLCHAIN_PROBES[toolchain],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+            output = (probe.stdout or probe.stderr).strip()
+            toolchain_version = output.splitlines()[0][:200] if output else "unknown"
+        except (OSError, subprocess.TimeoutExpired):
+            toolchain_version = "unavailable"
     return {
         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
         "os": platform.system().lower() or "unknown",
         "kernel": platform.release() or "unknown",
         "cpu": cpu[:200],
         "python": sys.version.split()[0],
-        "toolchain": toolchain,
+        "toolchain": toolchain_version,
         "dependency_lock_digest": dependency_lock_digest,
     }
 

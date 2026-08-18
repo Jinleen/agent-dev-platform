@@ -1,6 +1,8 @@
 import hashlib
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +13,11 @@ from agent_dev_platform.plugin import validate_plugin_bundle
 from agent_dev_platform.workspace.artifacts import ArtifactStore
 from agent_dev_platform.workspace.audit import audit_resources
 from agent_dev_platform.workspace.fs_guard import probe_filesystem
-from agent_dev_platform.execution.experiments import collect_benchmark_environment, environment_artifact_payload
+from agent_dev_platform.execution.experiments import (
+    ExperimentValidationError,
+    collect_benchmark_environment,
+    environment_artifact_payload,
+)
 
 
 class RiskGovernanceTests(unittest.TestCase):
@@ -96,6 +102,26 @@ class RiskGovernanceTests(unittest.TestCase):
         environment = collect_benchmark_environment(dependency_lock_digest="abc")
         self.assertEqual(environment["dependency_lock_digest"], "abc")
         self.assertEqual(environment_artifact_payload(environment)[0:1], b"{")
+
+    def test_benchmark_toolchain_uses_fixed_argv_and_rejects_code_execution(self) -> None:
+        completed = subprocess.CompletedProcess(
+            [sys.executable, "--version"], 0, "Python 3.14.0\n", ""
+        )
+        with patch(
+            "agent_dev_platform.execution.experiments.subprocess.run",
+            return_value=completed,
+        ) as run:
+            environment = collect_benchmark_environment(toolchain="python")
+
+        self.assertEqual(environment["toolchain"], "Python 3.14.0")
+        self.assertEqual(run.call_args.args[0], (sys.executable, "--version"))
+        self.assertNotIn("shell", run.call_args.kwargs)
+        for unsafe in ("python -c", "node -e", "/usr/bin/python"):
+            with self.subTest(unsafe=unsafe):
+                with self.assertRaisesRegex(
+                    ExperimentValidationError, "unsupported benchmark toolchain"
+                ):
+                    collect_benchmark_environment(toolchain=unsafe)
 
     def test_filesystem_probe_reports_local_mount(self) -> None:
         probe = probe_filesystem(Path(__file__).parents[1])

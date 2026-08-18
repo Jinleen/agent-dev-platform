@@ -119,6 +119,28 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payloads[1]["action"], "context_get")
         self.assertNotIn("command_id", payloads[1])
 
+    def test_experiment_environment_forwards_only_toolchain_identifier(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 1,
+            pid_start_time="1",
+        )
+        with patch.object(cli, "_endpoint", return_value=endpoint), patch.object(
+            cli, "read_token", return_value="token"
+        ), patch.object(
+            cli, "request_json", return_value={"ok": True}
+        ) as request, patch("builtins.print"):
+            self.assertEqual(cli.main([
+                "experiment-environment", "--toolchain", "python",
+                "--dependency-lock-digest", "lock-digest",
+            ]), 0)
+
+        payload = request.call_args.args[4]
+        self.assertEqual(payload, {
+            "action": "experiment_environment",
+            "toolchain": "python",
+            "dependency_lock_digest": "lock-digest",
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

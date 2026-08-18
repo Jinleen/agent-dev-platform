@@ -116,7 +116,10 @@ def main(argv: list[str] | None = None) -> int:
     audit = sub.add_parser("resource-audit")
     audit.add_argument("--endpoint")
     env = sub.add_parser("experiment-environment")
-    env.add_argument("--command", dest="benchmark_command")
+    env.add_argument(
+        "--toolchain",
+        choices=("python", "node", "cargo", "cmake", "qmake", "gcc", "g++", "rustc"),
+    )
     env.add_argument("--dependency-lock-digest", default="unknown")
     env.add_argument("--endpoint")
     capsule = sub.add_parser("capsule-refresh")
@@ -285,8 +288,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command in {"dag", "blockers"}:
             payload["run_id"] = args.run_id
         elif args.command == "experiment-environment":
-            if args.benchmark_command:
-                payload["command"] = args.benchmark_command
+            if args.toolchain:
+                payload["toolchain"] = args.toolchain
             payload["dependency_lock_digest"] = args.dependency_lock_digest
         elif args.command == "resource-audit":
             pass

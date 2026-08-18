@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_dev_platform.control_service import (
     CommandError,
@@ -12,7 +13,7 @@ from agent_dev_platform.control_service import (
 from agent_dev_platform.control_plane.migrations import CURRENT_SCHEMA_VERSION
 from agent_dev_platform.control_plane.models import Project as ControlPlaneProject
 from agent_dev_platform.control_plane.models import (
-    Artifact, Attempt, Checkout, IntegrationResult, IntegrationStatus, ProjectBinding,
+    Artifact, Attempt, Checkout, Handoff, IntegrationResult, IntegrationStatus, ProjectBinding,
     ProjectCapsuleSnapshot, Repository, Run, RunStatus, TaskContract, WorkItem,
     WorkItemStatus, Workspace,
 )
@@ -375,13 +376,47 @@ class ControlServiceTests(unittest.TestCase):
             created = service.execute_command({"action": "run_create", "command_id": "create-page", "workspace_id": "ws_1", "title": "demo", "contracts": [], "items": []})
             for index in range(3):
                 service.control_plane_store.save(__import__("agent_dev_platform.control_plane.models", fromlist=["WorkItem"]).WorkItem(title=f"item-{index}", task_contract_id=f"contract-{index}", run_id=created["run_id"], work_item_id=f"work-{index}"))
-            first = service.execute_command({"action": "run_items", "run_id": created["run_id"], "page_size": 2})
+            with patch.object(
+                service.control_plane_store,
+                "query",
+                side_effect=AssertionError("run_items must use a bounded query"),
+            ):
+                first = service.execute_command({"action": "run_items", "run_id": created["run_id"], "page_size": 2})
             self.assertEqual([item["work_item_id"] for item in first["items"]], ["work-0", "work-1"])
             self.assertTrue(first["next_cursor"])
             second = service.execute_command({"action": "run_items", "run_id": created["run_id"], "page_size": 2, "cursor": first["next_cursor"]})
             self.assertEqual([item["work_item_id"] for item in second["items"]], ["work-2"])
             with self.assertRaisesRegex(Exception, "invalid cursor"):
                 service.execute_command({"action": "artifacts", "page_size": 2, "cursor": first["next_cursor"]})
+
+            attempt = service.control_plane_store.save(Attempt(
+                attempt_id="attempt-page", work_item_id="work-0"
+            ))
+            for index in range(3):
+                service.control_plane_store.save(Handoff(
+                    handoff_id=f"handoff-{index}", attempt_id=attempt.attempt_id
+                ))
+            with patch.object(
+                service.control_plane_store,
+                "query",
+                side_effect=AssertionError("handoffs must use a bounded query"),
+            ):
+                handoff_first = service.execute_command({
+                    "action": "handoffs", "attempt_id": attempt.attempt_id,
+                    "page_size": 2,
+                })
+            self.assertEqual(
+                [item["handoff_id"] for item in handoff_first["handoffs"]],
+                ["handoff-0", "handoff-1"],
+            )
+            handoff_second = service.execute_command({
+                "action": "handoffs", "attempt_id": attempt.attempt_id,
+                "page_size": 2, "cursor": handoff_first["next_cursor"],
+            })
+            self.assertEqual(
+                [item["handoff_id"] for item in handoff_second["handoffs"]],
+                ["handoff-2"],
+            )
 
     def test_capabilities_are_versioned_and_describe_cursor_contract(self) -> None:
         service = ControlService.sqlite(":memory:", "scripts/remote")
@@ -396,6 +431,16 @@ class ControlServiceTests(unittest.TestCase):
         self.assertTrue(capabilities["actions"]["context_compile"]["requires_command_id"])
         self.assertTrue(capabilities["actions"]["context_get"]["read_only"])
         self.assertEqual(capabilities["limits"]["context_artifact_refs_max"], 64)
+
+    def test_experiment_environment_rejects_free_form_commands(self) -> None:
+        service = ControlService.sqlite(":memory:", "scripts/remote")
+        self.addCleanup(service.close)
+
+        with self.assertRaisesRegex(CommandError, "toolchain"):
+            service.execute_command({
+                "action": "experiment_environment",
+                "command": "python -c 'print(1)'",
+            })
 
     def test_workspace_export_and_import_commands_are_available(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -307,6 +307,78 @@ class ControlPlaneStoreTests(unittest.TestCase):
             ["project_id", "repository_id", "revision", "capsule_digest", "entity_id"],
         )
 
+    def test_fresh_schema_indexes_bounded_run_item_and_handoff_pages(self) -> None:
+        store = self._initialize()
+        connection = store._connect()  # type: ignore[attr-defined]
+
+        work_item_plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT payload_json FROM work_items "
+            "WHERE run_id = ? ORDER BY entity_id LIMIT 3",
+            ("run-page",),
+        ).fetchall()
+        handoff_plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT payload_json FROM handoffs "
+            "WHERE attempt_id = ? ORDER BY entity_id LIMIT 3",
+            ("attempt-page",),
+        ).fetchall()
+
+        self.assertTrue(any(
+            "work_items_run_idx" in str(tuple(item)) for item in work_item_plan
+        ))
+        self.assertFalse(any(
+            "USE TEMP B-TREE" in str(tuple(item)) for item in work_item_plan
+        ))
+        self.assertTrue(any(
+            "handoffs_attempt_idx" in str(tuple(item)) for item in handoff_plan
+        ))
+        self.assertFalse(any(
+            "USE TEMP B-TREE" in str(tuple(item)) for item in handoff_plan
+        ))
+
+    def test_v7_upgrade_rebuilds_bounded_page_indexes(self) -> None:
+        connection = sqlite3.connect(self.db_path)
+        connection.executescript(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
+            );
+            INSERT INTO schema_migrations(version, applied_at)
+                VALUES (1, 'now'), (2, 'now'), (3, 'now'), (4, 'now'),
+                       (5, 'now'), (6, 'now'), (7, 'now');
+            CREATE TABLE work_items (
+                entity_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                run_id TEXT, task_contract_id TEXT NOT NULL,
+                status TEXT NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE INDEX work_items_run_idx ON work_items(run_id);
+            CREATE TABLE handoffs (
+                entity_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                attempt_id TEXT NOT NULL, status TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            """
+        )
+
+        migrations_module.apply_migrations(connection)
+
+        self.assertEqual(
+            [row[2] for row in connection.execute(
+                "PRAGMA index_info(work_items_run_idx)"
+            )],
+            ["run_id", "entity_id"],
+        )
+        self.assertEqual(
+            [row[2] for row in connection.execute(
+                "PRAGMA index_info(handoffs_attempt_idx)"
+            )],
+            ["attempt_id", "entity_id"],
+        )
+        self.assertEqual(
+            connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0],
+            8,
+        )
+        connection.close()
+
     def test_legacy_integration_results_quarantines_orphans_and_preserves_valid_rows(self) -> None:
         connection = sqlite3.connect(self.db_path)
         connection.executescript(
