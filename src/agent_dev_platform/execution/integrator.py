@@ -16,6 +16,10 @@ from agent_dev_platform.control_plane.models import (
     WorkItemStatus, utc_now,
     new_id,
 )
+from agent_dev_platform.control_plane.base_resolution import (
+    MaterializedBaseResolutionError,
+    resolve_materialized_base_sha,
+)
 from agent_dev_platform.execution.approvals import ApprovalService
 from agent_dev_platform.control_plane.sqlite_store import FencingConflict, SQLiteControlPlaneStore
 from agent_dev_platform.workspace.artifacts import ArtifactIntegrityError, ArtifactStore
@@ -223,19 +227,10 @@ class Integrator:
             raise IntegrationFailure("stale_fencing", str(exc)) from exc
 
     def _resolve_base_sha(self, contract: TaskContract) -> str:
-        if contract.base_revision:
-            return contract.base_revision
-        source_id = contract.base_source
-        if hasattr(source_id, "commit_sha") and getattr(source_id, "commit_sha"):
-            return str(getattr(source_id, "commit_sha"))
-        if isinstance(source_id, str):
-            integration_id = source_id.removeprefix("integration:")
-            for result in self.store.query(IntegrationResult):
-                if result.integration_result_id == integration_id or result.source_contract_id == integration_id:
-                    if result.status is not IntegrationStatus.COMMITTED or not result.commit_sha:
-                        raise IntegrationFailure("base_not_committed", "dependency integration has no committed SHA")
-                    return result.commit_sha
-        raise IntegrationFailure("missing_base", "contract has no materialized integration base")
+        try:
+            return resolve_materialized_base_sha(self.store, contract)
+        except MaterializedBaseResolutionError as exc:
+            raise IntegrationFailure(exc.code, str(exc)) from exc
 
     def _validate_dependencies(self, request: IntegrationRequest, dependencies: Sequence[Artifact]) -> None:
         for dependency in dependencies:

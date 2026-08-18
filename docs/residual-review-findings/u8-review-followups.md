@@ -99,11 +99,12 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-009：Integrator 使用首条匹配记录解析依赖基线
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/execution/integrator.py:233`
 - **影响：** 未按 Repository 过滤，也未要求恰好一个 committed 候选，可能拒绝有效结果或选取错误 SHA。
 - **修复方向：** 与 `Coordinator.materialized_base_sha()` 共用唯一 committed-base resolver。
 - **回归要求：** 覆盖失败记录加成功记录、多成功记录歧义，以及跨 Repository 同 ID。
+- **收敛证据：** 新增 `control_plane.base_resolution.resolve_materialized_base_sha()` 作为 Coordinator 与 Integrator 的共同事实源；先按 Repository 限定候选，再要求恰好一个 `COMMITTED` 且含 `commit_sha` 的结果。Integrator 将 resolver 的 `missing_base`、`base_not_committed` 和 `base_ambiguous` 映射为结构化失败。`tests.test_integrator` 覆盖失败候选不遮蔽成功、多 committed 候选拒绝，以及跨 Repository 同 dependency ID 过滤。
 
 #### CR-U8-012：Agent 无法通过公共接口编译 canonical ContextBundle
 

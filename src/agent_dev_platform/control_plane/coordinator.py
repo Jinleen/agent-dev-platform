@@ -36,6 +36,7 @@ from .models import (
     WorkItem,
     WorkItemStatus,
 )
+from .base_resolution import resolve_materialized_base_sha
 from .scheduler import DAGValidationError, Scheduler
 from .sqlite_store import SQLiteControlPlaneStore, SnapshotConflict
 from agent_dev_platform.execution.providers.base import (
@@ -156,33 +157,7 @@ class Coordinator:
     def materialized_base_sha(self, contract: TaskContract) -> str:
         """Resolve a frozen contract to the exact committed execution base."""
 
-        if contract.base_revision:
-            return contract.base_revision
-        source = contract.base_source
-        if isinstance(source, IntegrationResult):
-            candidates = (source,)
-        elif isinstance(source, str) and source.startswith("integration:"):
-            dependency_id = source.removeprefix("integration:")
-            candidates = tuple(
-                result
-                for result in self.store.query(IntegrationResult)
-                if result.integration_result_id == dependency_id
-                or result.source_contract_id == dependency_id
-            )
-        else:
-            candidates = ()
-        committed = tuple(
-            result
-            for result in candidates
-            if result.repository_id == contract.repository_id
-            and result.status is IntegrationStatus.COMMITTED
-            and result.commit_sha
-        )
-        if len(committed) != 1:
-            raise ValueError(
-                "contract integration base must resolve to exactly one committed SHA"
-            )
-        return str(committed[0].commit_sha)
+        return resolve_materialized_base_sha(self.store, contract)
 
     def _mark_provider_cleanup_pending(self, handle: ProviderHandle, *, target_state: str) -> None:
         identities = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": handle.attempt_id})

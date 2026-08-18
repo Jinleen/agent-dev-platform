@@ -142,6 +142,69 @@ class IntegratorTests(unittest.TestCase):
                 self.integrator.integrate(request)
         self.assertEqual(ctx.exception.code, "git_timeout")
 
+    def test_dependency_base_ignores_failed_candidate_when_one_commit_is_valid(self) -> None:
+        contract = TaskContract(
+            repository_id="repo_1", project_id="project_1",
+            contract_id="contract_downstream", base_source="integration:contract_upstream",
+            dependencies=("contract_upstream",), allowed_write_scopes=("src",),
+            acceptance_criteria=("pass",), output_contract={"format": "patch"},
+        )
+        self.store.save(IntegrationResult(
+            integration_result_id="integration_0_failed",
+            source_contract_id="contract_upstream", repository_id="repo_1",
+            tree_hash="failed", status=IntegrationStatus.CONFLICT,
+        ))
+        self.store.save(IntegrationResult(
+            integration_result_id="integration_1_committed",
+            source_contract_id="contract_upstream", repository_id="repo_1",
+            tree_hash="committed", commit_sha="sha-valid",
+            status=IntegrationStatus.COMMITTED,
+        ))
+        self.assertEqual(self.integrator._resolve_base_sha(contract), "sha-valid")
+
+    def test_dependency_base_rejects_multiple_committed_candidates(self) -> None:
+        contract = TaskContract(
+            repository_id="repo_1", project_id="project_1",
+            contract_id="contract_ambiguous", base_source="integration:contract_upstream",
+            dependencies=("contract_upstream",), allowed_write_scopes=("src",),
+            acceptance_criteria=("pass",), output_contract={"format": "patch"},
+        )
+        for suffix in ("a", "b"):
+            self.store.save(IntegrationResult(
+                integration_result_id=f"integration_{suffix}",
+                source_contract_id="contract_upstream", repository_id="repo_1",
+                tree_hash=f"tree-{suffix}", commit_sha=f"sha-{suffix}",
+                status=IntegrationStatus.COMMITTED,
+            ))
+        with self.assertRaises(IntegrationFailure) as raised:
+            self.integrator._resolve_base_sha(contract)
+        self.assertEqual(raised.exception.code, "base_ambiguous")
+
+    def test_dependency_base_filters_same_dependency_id_by_repository(self) -> None:
+        self.store.save(Repository(
+            name="other", locator="https://example.test/other.git",
+            repository_id="repo_2",
+        ))
+        contract = TaskContract(
+            repository_id="repo_1", project_id="project_1",
+            contract_id="contract_repository", base_source="integration:contract_upstream",
+            dependencies=("contract_upstream",), allowed_write_scopes=("src",),
+            acceptance_criteria=("pass",), output_contract={"format": "patch"},
+        )
+        self.store.save(IntegrationResult(
+            integration_result_id="integration_0_other",
+            source_contract_id="contract_upstream", repository_id="repo_2",
+            tree_hash="other", commit_sha="sha-other",
+            status=IntegrationStatus.COMMITTED,
+        ))
+        self.store.save(IntegrationResult(
+            integration_result_id="integration_1_local",
+            source_contract_id="contract_upstream", repository_id="repo_1",
+            tree_hash="local", commit_sha="sha-local",
+            status=IntegrationStatus.COMMITTED,
+        ))
+        self.assertEqual(self.integrator._resolve_base_sha(contract), "sha-local")
+
     def test_git_inspector_timeout_is_reported_as_git_timeout(self) -> None:
         contract = self._contract()
         artifact = self._patch_artifact(base=contract.base_revision)
