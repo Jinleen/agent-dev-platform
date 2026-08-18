@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+install_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+export AGENT_DEV_INSTALL_ROOT=${AGENT_DEV_INSTALL_ROOT:-$install_root}
+export AGENT_DEV_SCRIPTS_DIR=${AGENT_DEV_SCRIPTS_DIR:-$install_root/runtime-scripts}
+
+if [ -z "${AGENT_DEV_DATA_DIR:-}" ] && [ -f "$install_root/.agent-dev-data-dir" ] && \
+  [ ! -L "$install_root/.agent-dev-data-dir" ]; then
+  IFS= read -r AGENT_DEV_DATA_DIR < "$install_root/.agent-dev-data-dir"
+  export AGENT_DEV_DATA_DIR
+fi
+if [ -z "${AGENT_DEV_DB_PATH:-}" ] && [ -f "$install_root/.agent-dev-db-path" ] && \
+  [ ! -L "$install_root/.agent-dev-db-path" ]; then
+  IFS= read -r AGENT_DEV_DB_PATH < "$install_root/.agent-dev-db-path"
+  export AGENT_DEV_DB_PATH
+fi
+if [ -z "${AGENT_DEV_ENDPOINT_PATH:-}" ] && \
+  [ -f "$install_root/.agent-dev-endpoint-path" ] && \
+  [ ! -L "$install_root/.agent-dev-endpoint-path" ]; then
+  IFS= read -r AGENT_DEV_ENDPOINT_PATH < "$install_root/.agent-dev-endpoint-path"
+  export AGENT_DEV_ENDPOINT_PATH
+fi
+
+runtime_root=$install_root/venv
+if [ -f "$install_root/.agent-dev-runtime-path" ] && \
+  [ ! -L "$install_root/.agent-dev-runtime-path" ]; then
+  IFS= read -r runtime_root < "$install_root/.agent-dev-runtime-path"
+fi
+runtime=$runtime_root/bin/agent-dev
+if [ ! -x "$runtime" ]; then
+  printf '%s\n' 'Agent Dev Platform runtime is missing; reinstall it.' >&2
+  exit 127
+fi
+exec "$runtime" "$@"

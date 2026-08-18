@@ -21,13 +21,26 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ## Codex Plugin 与本地 daemon
 
 ```bash
-PYTHONPATH=src python3 -m agent_dev_platform.interfaces.cli daemon-start
-PYTHONPATH=src python3 -m agent_dev_platform.interfaces.cli health
+./scripts/install_local.sh
+~/.local/share/agent-dev-platform/bin/agent-dev health
 ```
 
-Plugin 目录只提供入口；持久 SQLite、Artifact、token 和 endpoint 默认位于 `~/.agent-dev-platform/`，项目知识仍由 Workspace/Project 原目录拥有。详见 [docs/plugin-installation.md](docs/plugin-installation.md)、[docs/workspace-model.md](docs/workspace-model.md) 和 [docs/control-plane-protocol.md](docs/control-plane-protocol.md)。
+安装器在稳定的 versioned 路径构建并 smoke 受管 Python 环境，再事务式切换本地
+Codex Marketplace、最小 Plugin 和 daemon。Plugin 缓存只包含 manifest、MCP
+launcher 和 Skill；持久
+SQLite、Artifact、token 和 endpoint 默认位于 `~/.agent-dev-platform/`，项目知识
+仍由 Workspace/Project 原目录拥有。安装配置可跨会话恢复自定义路径；每次升级
+切换前都会创建经过完整性校验的 `0600` SQLite 备份，失败时恢复旧 runtime、注册
+和数据库；默认卸载不会删除这些持久数据。
 
-FastAPI, LangGraph, OpenAI Agents SDK, and Feishu SDK are declared as runtime dependencies for the full integration phase.
+完整的安装、升级、卸载和恢复流程见
+[docs/plugin-installation.md](docs/plugin-installation.md)，数据所有权见
+[docs/workspace-model.md](docs/workspace-model.md)，协议见
+[docs/control-plane-protocol.md](docs/control-plane-protocol.md)。
+
+控制面核心无第三方运行时依赖。FastAPI、LangGraph、OpenAI Agents SDK 和飞书
+SDK 仅在需要相应适配器时通过 `pip install 'agent-dev-platform[integrations]'`
+显式安装。
 
 ## Run The Local Control Service
 

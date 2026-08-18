@@ -5,7 +5,13 @@
       "cwd": ".",
       "env_vars": [
         "AGENT_DEV_DATA_DIR",
+        "AGENT_DEV_DB_PATH",
         "AGENT_DEV_ENDPOINT_PATH",
+        "AGENT_DEV_INSTALL_ROOT",
+        "AGENT_DEV_PYTHON",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
         "PATH"
       ],
       "startup_timeout_sec": 10,

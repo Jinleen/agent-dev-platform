@@ -160,3 +160,33 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 - `experiment_environment` 的自由格式 `command` 已移除；公共 API 和 CLI 只接受固定 `toolchain` identifier，服务端映射为不可附加参数的版本探测 argv，并以无 shell、5 秒 timeout、仅 PATH 环境执行。回归覆盖 `python -c`、`node -e` 与绝对路径拒绝。
 - MCP 动态工具仅公开宽泛 object schema。后续应为每个 action 提供 required fields、字段类型、revision、command ID 和示例，避免 Agent 依赖猜测或源码读取。
 - IntegrationResult 表重建测试尚未注入中途 SQL 失败，不能替代真实事务回滚和恢复演练。
+
+## 2026-08-19 本地 Plugin 部署收口后的延期项
+
+来源：`ce-code-review` run `20260819-final-XPAcGc`。本轮 P0/P1 已通过回归测试、
+435 项完整测试套件和隔离 install -> upgrade -> uninstall dogfood 清零。以下 P2 由用户
+批准记录后延期，责任域为后续 deployment hardening；在公开发布、多用户主机或无人值守
+部署前重新评估并关闭：
+
+- Codex `plugin list` 与 `marketplace list` 目前只严格校验顶层 JSON object；嵌套字段
+  缺失或变形可能被解释为空状态。后续应给两类响应建立严格 decoder，并增加损坏输出下
+  不改变注册状态的测试。
+- install 会写 HOME 与当前 XDG config 两个 discovery pointer，uninstall 只能枚举当前
+  环境可见的 roots。切换 `XDG_CONFIG_HOME` 后可能留下无害但陈旧的 pointer；后续应把
+  pointer 清单写入 activation manifest，卸载按记录清理。
+- Plugin 注册补偿或旧 daemon 重启失败仍主要通过 warning 报告；异常路径虽保留关键
+  recovery 文件，但尚无统一的 durable rollback-incomplete journal。进程崩溃/掉电后的
+  自动恢复同样依赖未来的 versioned activation transaction。
+- 自定义路径会拒绝 symlink、非 sticky 可写祖先以及不安全叶节点，但尚未用目录 fd 绑定
+  全部路径操作；外部 UID 拥有的只读祖先仍存在窄 TOCTOU 窗口。当前只接受 private、
+  strict-local、单用户目录部署。
+- `install()` 的补偿流程仍由多个阶段 flag 驱动，InstallRecord、sidecar、discovery pointer
+  和 launcher 环境构成多事实源；后续应收敛为显式 deployment transaction 与单一原子
+  activation manifest。
+- `CommandFailed` 目前作为通用子命令失败类型，同时用于 daemon-start 的“已确认失败”
+  判定。后续新增 transport 时应引入 daemon-specific start outcome，避免把非零退出之外的
+  副作用语义错误外推。
+
+审查覆盖限制：独立 Claude Opus 5 peer 在 1200 秒硬上限内未产出 schema-shaped 结果，
+已回收；本轮最终门禁以 correctness、security、reliability、API contract、testing、
+maintainability 和 agent-native 本地 reviewer 及可复现验证为准。

@@ -23,14 +23,14 @@ base revision, allowed write scope, verification commands and Commit approval
 boundary. Workers share structured Context, TaskContract, Artifact and Handoff
 records instead of chat history.
 
-Workspace portability is available through `workspace-export` and
-`workspace-import`; imported repositories remain pathless until explicit
-rebind paths are supplied. Start a worker through `worker-start` only with a
+Workspace portability is available through `workspace_export` and
+`workspace_import`; imported repositories remain pathless until explicit
+rebind paths are supplied. Start a worker through `worker_start` only with a
 persisted ContextBundle ID/revision and confirmed source repository path. The
 daemon loads the canonical bundle, validates its contract, capsule, manifest,
 and artifact provenance, then claims a Lease and provisions an isolated
 Checkout before invoking the Provider. Never submit caller-authored Context
-sources, trust labels, manifests, or artifacts to `worker-start`.
+sources, trust labels, manifests, or artifacts to `worker_start`.
 
 After verification passes, inspect the persisted `awaiting_approval`
 IntegrationResult and create an exact `approval_request`. The bridge cannot

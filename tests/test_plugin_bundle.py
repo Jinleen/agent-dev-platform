@@ -1,13 +1,26 @@
 import json
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from agent_dev_platform import deployment
 from agent_dev_platform.plugin import PluginBundleError, validate_plugin_bundle
+from agent_dev_platform.deployment import (
+    DeploymentError,
+    InstallRecord,
+    SCHEMA_VERSION,
+    _DeploymentLock,
+    _run as run_deploy_command,
+    install as deploy_install,
+)
 from agent_dev_platform.config import Settings
 from agent_dev_platform.control_plane.models import (
     Artifact, Attempt, AttemptStatus, Handoff, HandoffStatus,
@@ -20,7 +33,9 @@ from agent_dev_platform.interfaces.daemon import Daemon
 from agent_dev_platform.workspace.git import GitRepositoryInspector
 
 
-class PluginBundleTests(unittest.TestCase):
+from tests.deployment_test_support import DeploymentTestSupport
+
+class PluginBundleTests(DeploymentTestSupport, unittest.TestCase):
     def test_manifest_companion_and_skill_are_portable(self) -> None:
         root = Path(__file__).parents[1]
         manifest = json.loads((root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
@@ -31,8 +46,98 @@ class PluginBundleTests(unittest.TestCase):
         server = companion["mcpServers"]["agent-dev-platform"]
         self.assertEqual(server["command"], "./scripts/launch_agent_dev_mcp")
         self.assertEqual(server["cwd"], ".")
+        self.assertGreaterEqual(
+            set(server["env_vars"]),
+            {"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"},
+        )
         self.assertTrue((root / "scripts" / "launch_agent_dev_mcp").stat().st_mode & 0o111)
         self.assertNotIn("token", json.dumps(manifest).lower())
+
+        for skill_path in (
+            root / "skills" / "control-plane" / "SKILL.md",
+            root / "plugin" / "skills" / "control-plane" / "SKILL.md",
+        ):
+            skill = skill_path.read_text(encoding="utf-8")
+            self.assertNotIn("`workspace-export`", skill)
+            self.assertNotIn("`workspace-import`", skill)
+            self.assertNotIn("`worker-start`", skill)
+            self.assertIn("`workspace_export`", skill)
+            self.assertIn("`workspace_import`", skill)
+            self.assertIn("`worker_start`", skill)
+
+        marketplace = json.loads(
+            (root / ".agents" / "plugins" / "marketplace.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(marketplace["name"], "agent-dev-platform")
+        self.assertEqual(marketplace["plugins"], [{
+            "name": "agent-dev-platform",
+            "source": {"source": "local", "path": "./plugin"},
+            "policy": {
+                "installation": "AVAILABLE",
+                "authentication": "ON_INSTALL",
+            },
+            "category": "Coding",
+        }])
+
+        packaged_root = root / "plugin"
+        packaged_manifest = json.loads(
+            (packaged_root / ".codex-plugin" / "plugin.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(packaged_manifest, manifest)
+        self.assertEqual(
+            (packaged_root / "skills" / "control-plane" / "SKILL.md").read_text(
+                encoding="utf-8"
+            ),
+            (root / "skills" / "control-plane" / "SKILL.md").read_text(
+                encoding="utf-8"
+            ),
+        )
+        project_version = tomllib.loads(
+            (root / "pyproject.toml").read_text(encoding="utf-8")
+        )["project"]["version"]
+        self.assertEqual(
+            validate_plugin_bundle(packaged_root),
+            {
+                "name": "agent-dev-platform",
+                "version": project_version,
+                "skills": ["skills/control-plane/SKILL.md"],
+                "mcp_servers": ["agent-dev-platform"],
+            },
+        )
+        packaged_files = {
+            str(path.relative_to(packaged_root))
+            for path in packaged_root.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(packaged_files, {
+            ".codex-plugin/plugin.json",
+            ".mcp.json",
+            "scripts/launch_agent_dev_mcp",
+            "skills/control-plane/SKILL.md",
+        })
+
+    def test_local_control_plane_install_has_no_third_party_runtime_dependencies(self) -> None:
+        root = Path(__file__).parents[1]
+        project = tomllib.loads(
+            (root / "pyproject.toml").read_text(encoding="utf-8")
+        )["project"]
+
+        self.assertEqual(project["dependencies"], [])
+        self.assertEqual(
+            set(project["optional-dependencies"]["integrations"]),
+            {
+                "fastapi>=0.115",
+                "uvicorn[standard]>=0.30",
+                "pydantic>=2.8",
+                "langgraph>=0.2",
+                "openai-agents>=0.2",
+                "lark-oapi>=1.4",
+            },
+        )
 
     def test_bundled_launcher_resolves_the_packaged_python_module(self) -> None:
         root = Path(__file__).parents[1]
@@ -51,20 +156,42 @@ class PluginBundleTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 127)
         self.assertNotIn("No module named agent_dev_platform", completed.stderr)
 
+    def test_packaged_launcher_uses_the_managed_python_install(self) -> None:
+        root = Path(__file__).parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            install_root = Path(tmp) / "managed"
+            python = install_root / "venv" / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            python.write_text(
+                "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -c ]; then exit 0; fi\n"
+                "printf '%s\\n' 'usage: agent-dev-mcp'\n",
+                encoding="utf-8",
+            )
+            python.chmod(0o700)
+            completed = subprocess.run(
+                [
+                    str(root / "plugin" / "scripts" / "launch_agent_dev_mcp"),
+                    "--help",
+                ],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": tmp,
+                    "AGENT_DEV_INSTALL_ROOT": str(install_root),
+                },
+                timeout=5,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("usage: agent-dev-mcp", completed.stdout)
+
     def test_installed_launcher_completes_real_mcp_lifecycle(self) -> None:
         source = Path(__file__).parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             installed = root / "installed-plugin"
-            installed.mkdir()
-            for directory in (".codex-plugin", "skills", "src"):
-                shutil.copytree(source / directory, installed / directory)
-            (installed / "scripts").mkdir()
-            shutil.copy2(
-                source / "scripts" / "launch_agent_dev_mcp",
-                installed / "scripts" / "launch_agent_dev_mcp",
-            )
-            shutil.copy2(source / ".mcp.json", installed / ".mcp.json")
+            shutil.copytree(source / "plugin", installed)
             scripts = root / "verification-scripts"
             scripts.mkdir(mode=0o700)
             unit_script = scripts / "run_unit_tests.sh"
@@ -196,6 +323,7 @@ class PluginBundleTests(unittest.TestCase):
                 env={
                     **os.environ,
                     "AGENT_DEV_PYTHON": sys.executable,
+                    "PYTHONPATH": str(source / "src"),
                     "AGENT_DEV_DATA_DIR": str(data),
                     "AGENT_DEV_ENDPOINT_PATH": settings.endpoint_path,
                 },

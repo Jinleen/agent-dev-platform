@@ -1,4 +1,5 @@
 import json
+import http.client
 import os
 import pwd
 import signal
@@ -349,11 +350,152 @@ class CliTests(unittest.TestCase):
         settings = cli.load_settings({})
         self.assertEqual(settings.trusted_operators, (current,))
 
-    def test_daemon_stop_pending_is_nonzero_and_reported(self) -> None:
+    def test_daemon_stop_pending_waits_for_confirmed_shutdown(self) -> None:
         endpoint = DaemonEndpoint("127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 1, pid_start_time="1")
-        with patch.object(cli, "_endpoint", return_value=endpoint), patch.object(cli, "read_token", return_value="token"), patch.object(cli, "request_json", return_value={"ok": True, "result": {"status": "stop_pending"}}), patch("builtins.print") as printed:
+        with patch.object(cli, "_endpoint", return_value=endpoint), patch.object(cli, "read_token", return_value="token"), patch.object(cli, "request_json", return_value={"ok": True, "result": {"status": "stop_pending"}}), patch.object(cli, "_confirm_daemon_stopped", return_value=True) as confirm, patch("builtins.print") as printed:
+            self.assertEqual(cli.main(["daemon-stop"]), 0)
+            confirm.assert_called_once()
+            self.assertIn("stopped", printed.call_args.args[0])
+
+    def test_daemon_stop_pending_remains_nonzero_without_confirmation(self) -> None:
+        endpoint = DaemonEndpoint("127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 1, pid_start_time="1")
+        with patch.object(cli, "_endpoint", return_value=endpoint), patch.object(cli, "read_token", return_value="token"), patch.object(cli, "request_json", return_value={"ok": True, "result": {"status": "stop_pending"}}), patch.object(cli, "_confirm_daemon_stopped", return_value=False):
             self.assertEqual(cli.main(["daemon-stop"]), 1)
-            self.assertIn("stop_pending", printed.call_args.args[0])
+
+    def test_daemon_stop_confirms_incomplete_http_response(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 42,
+            pid_start_time="start",
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_endpoint", return_value=endpoint
+        ), patch.object(cli, "read_token", return_value="token"), patch.object(
+            cli, "request_json", side_effect=http.client.IncompleteRead(b"{")
+        ), patch.object(
+            cli, "_confirm_daemon_stopped", return_value=True
+        ) as confirm, patch("builtins.print"):
+            endpoint_path = Path(tmp) / "endpoint.json"
+            self.assertEqual(
+                cli.main(["daemon-stop", "--endpoint", str(endpoint_path)]), 0
+            )
+        confirm.assert_called_once_with(endpoint, endpoint_path)
+
+    def test_daemon_stop_confirms_success_after_response_disconnect(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 42,
+            pid_start_time="start",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            endpoint_path = Path(tmp) / "endpoint.json"
+            endpoint_path.write_text("{}", encoding="utf-8")
+
+            def disconnect_after_stop(*_args: object, **_kwargs: object) -> dict[str, object]:
+                endpoint_path.unlink()
+                raise ConnectionResetError("remote end closed connection without response")
+
+            with (
+                patch.object(cli, "_endpoint", return_value=endpoint),
+                patch.object(cli, "read_token", return_value="token"),
+                patch.object(cli, "request_json", side_effect=disconnect_after_stop),
+                patch.object(cli, "_linux_process_stat", return_value=None),
+                patch.object(cli.os, "kill", side_effect=ProcessLookupError),
+                patch("builtins.print") as printed,
+            ):
+                self.assertEqual(
+                    cli.main(["daemon-stop", "--endpoint", str(endpoint_path)]),
+                    0,
+                )
+            self.assertIn("stopped", printed.call_args.args[0])
+
+    def test_daemon_stop_disconnect_fails_while_identity_is_still_live(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 42,
+            pid_start_time="start",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            endpoint_path = Path(tmp) / "endpoint.json"
+            with (
+                patch.object(cli, "_endpoint", return_value=endpoint),
+                patch.object(cli, "read_token", return_value="token"),
+                patch.object(cli, "request_json", side_effect=RuntimeError("disconnect")),
+                patch.object(cli, "_confirm_daemon_stopped", return_value=False),
+            ):
+                self.assertEqual(
+                    cli.main(["daemon-stop", "--endpoint", str(endpoint_path)]),
+                    1,
+                )
+
+    def test_daemon_stop_does_not_treat_programming_errors_as_response_loss(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 42,
+            pid_start_time="start",
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_endpoint", return_value=endpoint
+        ), patch.object(cli, "read_token", return_value="token"), patch.object(
+            cli, "request_json", side_effect=ValueError("invalid response")
+        ), patch.object(
+            cli, "_confirm_daemon_stopped", return_value=True
+        ) as confirm:
+            self.assertEqual(
+                cli.main([
+                    "daemon-stop", "--endpoint", str(Path(tmp) / "endpoint.json")
+                ]),
+                1,
+            )
+        confirm.assert_not_called()
+
+    def test_stop_confirmation_requires_dead_or_reused_process_identity(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 42,
+            pid_start_time="start",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            endpoint_path = Path(tmp) / "endpoint.json"
+            for stat, expected in (
+                (("start", 1, 42, "S"), False),
+                (("reused", 1, 42, "S"), True),
+                (("start", 1, 42, "Z"), True),
+            ):
+                with self.subTest(stat=stat), patch.object(
+                    cli, "_linux_process_stat", return_value=stat
+                ):
+                    self.assertEqual(
+                        cli._confirm_daemon_stopped(
+                            endpoint, endpoint_path, timeout_seconds=0
+                        ),
+                        expected,
+                    )
+
+    def test_stop_confirmation_fails_closed_when_proc_identity_is_unreadable(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 42,
+            pid_start_time="start",
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "_linux_process_stat", return_value=None
+        ), patch.object(cli.os, "kill", return_value=None):
+            self.assertFalse(cli._confirm_daemon_stopped(
+                endpoint, Path(tmp) / "endpoint.json", timeout_seconds=0
+            ))
+
+    def test_stop_confirmation_default_covers_maintenance_drain_timeout(self) -> None:
+        endpoint = DaemonEndpoint(
+            "127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 42,
+            pid_start_time="start",
+        )
+        settings = MagicMock(maintenance_stop_timeout_seconds=5.0)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            cli, "load_settings", return_value=settings
+        ), patch.object(
+            cli, "_linux_process_stat", return_value=("start", 1, 42, "S")
+        ) as process_stat, patch.object(
+            cli.time, "monotonic", side_effect=[0.0, 2.5, 6.1]
+        ), patch.object(cli.time, "sleep"):
+            self.assertFalse(cli._confirm_daemon_stopped(
+                endpoint, Path(tmp) / "endpoint.json"
+            ))
+        self.assertEqual(process_stat.call_count, 2)
 
     def test_run_start_dedicated_command_forwards_action(self) -> None:
         endpoint = DaemonEndpoint("127.0.0.1", 1234, "/tmp/token", "instance", "epoch", 1, pid_start_time="1")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -148,6 +149,43 @@ def _endpoint_parent(endpoint: DaemonEndpoint) -> str:
 def _endpoint(path: str | None = None) -> DaemonEndpoint:
     endpoint_path = Path(path or load_settings().endpoint_path).expanduser()
     return validate_endpoint(DaemonEndpoint.from_path(endpoint_path))
+
+
+def _confirm_daemon_stopped(
+    endpoint: DaemonEndpoint,
+    endpoint_path: Path,
+    *,
+    timeout_seconds: float | None = None,
+) -> bool:
+    """Confirm a lost stop response only from durable local lifecycle state."""
+    if timeout_seconds is None:
+        timeout_seconds = max(
+            2.0,
+            load_settings().maintenance_stop_timeout_seconds + 1.0,
+        )
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        stat = _linux_process_stat(endpoint.pid)
+        if stat is not None:
+            process_identity_gone = (
+                stat[0] != endpoint.pid_start_time or stat[3] == "Z"
+            )
+        else:
+            try:
+                os.kill(endpoint.pid, 0)
+            except ProcessLookupError:
+                process_identity_gone = True
+            except (PermissionError, OSError):
+                process_identity_gone = False
+            else:
+                # A live PID whose start identity cannot be inspected is not
+                # evidence that the original daemon has exited.
+                process_identity_gone = False
+        if not endpoint_path.exists() and process_identity_gone:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def request_json(endpoint: DaemonEndpoint, token: str, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -326,13 +364,40 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(signal.SIGINT, previous_sigint)
         return 0
     if args.command == "daemon-stop":
+        endpoint_path = Path(
+            getattr(args, "endpoint", None) or load_settings().endpoint_path
+        ).expanduser()
         try:
-            endpoint = _endpoint(getattr(args, "endpoint", None))
+            endpoint = _endpoint(str(endpoint_path))
             token = read_token(endpoint)
-            result = request_json(endpoint, token, "POST", "/v1/daemon/stop", {})
+            try:
+                result = request_json(
+                    endpoint, token, "POST", "/v1/daemon/stop", {}
+                )
+            except (ConnectionError, RuntimeError, http.client.HTTPException):
+                if not _confirm_daemon_stopped(endpoint, endpoint_path):
+                    return 1
+                result = {
+                    "ok": True,
+                    "result": {
+                        "status": "stopped",
+                        "confirmed_by": "local_process_identity",
+                    },
+                }
             if result.get("ok") is False:
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True))
                 return 1
+            if result.get("result", {}).get("status") == "stop_pending":
+                if not _confirm_daemon_stopped(endpoint, endpoint_path):
+                    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                    return 1
+                result = {
+                    "ok": True,
+                    "result": {
+                        "status": "stopped",
+                        "confirmed_by": "local_process_identity",
+                    },
+                }
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             if result.get("result", {}).get("status") != "stopped":
                 return 1

@@ -8,6 +8,7 @@ older local scripts, but new hosts should use ``initialize``/``tools/list``/
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import uuid
@@ -165,7 +166,12 @@ class MCPBridge:
                 stdout.flush()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-dev-mcp",
+        description="Run the Agent Dev Platform MCP stdio bridge.",
+    )
+    parser.parse_args(argv)
     MCPBridge().serve()
     return 0
 

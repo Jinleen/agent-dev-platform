@@ -66,9 +66,9 @@ flowchart TD
 | 6 | Run | Create/start a Run and inspect status, DAG, blockers, and events through public interfaces | Pass | - | - | - |
 | 7 | Portability | Export, import into fresh state, and explicitly rebind repository paths | Pass | Imported Project knowledge roots remain null, matching recorded CR-U8-005 | deferred | - |
 | 8 | Security | Reject missing or invalid endpoint/token state without exposing secrets | Pass | Fail closed, but missing endpoint prints a raw Python traceback | deferred | - |
-| 9 | Plugin | Start a new Codex session with the installed Plugin and complete read-only requests | Pass | The original bundle depended on a globally installed executable | A bundle-relative launcher now resolves bundled `src`; fresh Codex sessions completed `health` and `capabilities` | local working tree |
+| 9 | Plugin | Start a new Codex session with the installed Plugin and complete read-only requests | Pass | Installing from the repository root copied `.git`, local venv, SQLite and unrelated source into Codex cache | Marketplace source now points to a four-file minimal Plugin; its launcher resolves the managed runtime outside the replaceable cache | local working tree |
 | 10 | Known boundary | Confirm unsafe real Worker, integration, and Learning flows remain outside this dogfood run | Pass | - | - | - |
-| 11 | Cleanup | Remove the temporary Plugin/marketplace and verify daemon/process/temp-state cleanup | Pass | The second daemon stop command exited 1 without output even though the process stopped and its endpoint was removed | deferred | - |
+| 11 | Cleanup | Remove the temporary Plugin/marketplace and verify daemon/process/temp-state cleanup | Pass | Foreground daemon could exit after deleting endpoint but before flushing the HTTP stop response | CLI now confirms a lost response only when the endpoint is gone and the original PID identity is no longer live | local working tree |
 | 12 | Regression | Run the full automated test suite after dogfood | Pass | 317 tests passed with 2 skips; two existing HTTPError ResourceWarnings were emitted | deferred | - |
 | 13 | Recovery | Restart the daemon and connect from a new installed-Plugin MCP process | Pass | - | Added discoverable `workspace_list`, `project_list`, `run_list`, and `context_list` actions | local working tree |
 | 14 | Lifecycle | Exercise `integration_apply`, `verification_run`, approval, and `integration_commit` through the installed bundled launcher | Pass | - | - | local working tree |
@@ -76,10 +76,17 @@ flowchart TD
 | 16 | Restore | Restore the pre-upgrade v6 backup independently and verify its original schema and rows | Pass | - | - | local working tree |
 | 17 | Migration matrix | Upgrade representative v1 through v8 databases to v9, preserving counts and restoring each pre-upgrade backup | Pass | - | - | local working tree |
 | 18 | Provenance | Reject dependency Artifacts from another Run or without the producer contract's materialized base | Pass | Final closure review found an old-Run Artifact gap | Bound canonical Artifact provenance to the current Run and producer base | local working tree |
+| 19 | Deployment | Install, upgrade, uninstall and reinstall through the checked-in scripts using isolated real Codex/runtime/data roots | Pass | Renaming a staged venv broke console-script shebangs | Runtime candidates now use stable versioned paths; the installer persists an atomic runtime pointer, saves a private integrity-checked backup, and preserves state through uninstall/reinstall | local working tree |
+| 20 | Rollback | Inject Codex registration, health and mid-file-swap failures | Pass | The original installer had no rollback and initially entered rollback state after several destructive moves | The deployment transaction now restores exact Plugin state, wrapper/scripts, database and the previously running daemon; an unvalidated daemon is stopped before rollback | local working tree |
+| 21 | Managed runtime | Install with a custom SQLite path, then use a clean-shell Plugin launcher for MCP initialize, tools/list and health | Pass | The wrapper originally forgot `AGENT_DEV_DB_PATH`, and the interpreter override bypassed discovery | Both launchers restore persisted data/database/endpoint configuration before selecting Python | local working tree |
+| 22 | Deployment recovery | Exercise `stop_pending`, lost start/stop results, stale endpoints, real SQLite restore and rollback failures | Pass | Command return values were incorrectly treated as proof of daemon state | PID-bound reconciliation now confirms actual lifecycle state, preserves uncertain candidates, and contains compensation failures | local working tree |
 
 ## What Was Fixed
 
-- Added a portable bundle-relative MCP launcher and installed it from an isolated local marketplace.
+- Added a minimal stateless Plugin package and a portable launcher that resolves the managed Python runtime outside Codex's replaceable cache.
+- Added local install/uninstall entrypoints with stable versioned runtimes, persisted cross-session discovery, bounded external commands, daemon readiness checks, private pre-upgrade backups, exact Plugin replacement, transactional rollback, and data-preserving removal.
+- Persisted custom SQLite paths across clean shells and verified the managed Plugin launcher against the installed wheel rather than a source `PYTHONPATH` override.
+- Reconciled stale endpoint identities and lost daemon lifecycle results; uncertain candidate processes now retain their runtime and recovery evidence instead of being deleted.
 - Added versioned, closed JSON action schemas, including public `integration_apply` and `verification_run` actions.
 - Made background daemon startup wait for a live endpoint owned by the spawned PID; child failure and readiness timeout now return nonzero diagnostics.
 - Verified the installed Plugin from fresh model-backed Codex sessions. `health` returned `status=ok`, `component=control-service`, `version=0.1.0`; `capabilities` returned `control-plane-actions/v1` and exposed both lifecycle actions.
@@ -90,7 +97,6 @@ flowchart TD
 
 ## Paper Cuts (by persona)
 
-- **Solo Codex developer** - `agent-dev-mcp --help` attempts daemon connection instead of showing help - low - deferred.
 - **Local operator** - missing endpoint state emits a Python traceback instead of a stable CLI diagnostic - moderate - deferred.
 
 ## Console Errors
@@ -98,9 +104,9 @@ flowchart TD
 Browser console is not applicable.
 
 - Clean-venv install with `--no-build-isolation` failed because `setuptools.build_meta` was unavailable; the standard isolated PEP 517 build succeeded.
-- `agent-dev-mcp --help` exited 1 after trying the default endpoint.
+- `agent-dev-mcp --help` now prints usage without contacting the daemon.
 - The original background launcher returned 0 before a port-bind failure. The remediated launcher returns nonzero and includes `Address already in use`.
-- Stopping the second daemon exited 1 without a diagnostic, although the process stopped and the endpoint was removed.
+- A stop response can be lost during foreground process exit; CLI now returns success only after independently confirming endpoint removal and original PID termination.
 - A missing endpoint correctly denied access but printed an uncaught `FileNotFoundError` traceback.
 - Direct stdio MCP completed initialize, tools/list, health, and capabilities successfully.
 - Fresh Codex sessions with automatic approval routing completed the installed Plugin's `health` and `capabilities` MCP calls. Earlier noninteractive attempts without approval routing reported cancellation; direct stdio calls proved the server itself remained healthy.
@@ -125,10 +131,13 @@ Remediation dogfood and the deployment rehearsal are complete; the final regress
 
 - Clean-environment package installation, local marketplace installation, cached Plugin structure, direct stdio MCP, multi-project discovery, Run inspection, portability, and fail-closed checks passed.
 - The installed Plugin is now usable from a fresh Codex session and exposes versioned closed action contracts.
+- The installed Plugin cache contains only its manifest, MCP configuration, launcher and Skill; no repository metadata, source checkout, venv or durable data is copied into it.
+- The checked-in installer completed a fresh real-Codex install, a same-version upgrade with a `0600` integrity-checked backup, a data-preserving uninstall and a reinstall; automated fault injection also restored the original runtime and daemon after registration, health and mid-swap failures.
+- The final isolated real-Codex rehearsal used a non-default SQLite path, completed managed-runtime MCP initialize/tools/list/health, upgraded with a private backup, removed exact Plugin/Marketplace registration, and preserved the custom database through uninstall.
 - Background startup now acknowledges readiness or a bounded failure.
 - A fresh MCP session after daemon restart rediscovered the same persisted Workspace, Project, Run, and ContextBundle through stable paginated tools.
 - The installed bundled launcher completed apply, verification, approval, and commit against a disposable controlled Checkout without mutating its source repository.
 - Fresh v9 initialization and representative v1-through-v8 upgrades all passed integrity and foreign-key checks. Every case preserved Workspace, Repository, Project, Run, WorkItem, and Checkout counts; v4/v5 quarantined the expected orphan; all upgraded queries used the expected covering indexes without temporary sorting; every `0600` pre-upgrade backup restored at its original version with its original rows.
-- The earlier 317-test baseline passed; the expanded post-remediation suite is rerun as part of the final release gate.
-- Temporary isolated state is retained only until final evidence capture, then removed.
+- The expanded post-remediation suite passed 435 tests with 2 environment-dependent skips.
+- All temporary real-Codex and automated deployment sandboxes were removed after evidence capture.
 - Product fixes are present in the local working tree and have not been pushed.
