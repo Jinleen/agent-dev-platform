@@ -27,6 +27,8 @@ class MCPBridge:
         self.token = read_token(self.endpoint)
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if "action" in arguments:
+            return {"ok": False, "error": {"code": "invalid_request", "message": "action is reserved by the MCP bridge"}}
         if name in {"daemon_start", "daemon_stop", "approval_grant", "approval_issue", "git_commit", "worker_stop"}:
             return {"ok": False, "error": {"code": "forbidden_tool", "message": "MCP bridge cannot manage daemon or issue grants"}}
         if name == "health":

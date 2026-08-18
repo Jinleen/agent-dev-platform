@@ -48,6 +48,25 @@ class MCPBridgeTests(unittest.TestCase):
                 self.assertEqual(payload["action"], "run_pause")
                 self.assertTrue(payload["command_id"])
 
+    def test_tool_arguments_cannot_override_the_declared_action(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / "token"
+            token.write_text("local-token-012345678901234567890123\n", encoding="utf-8")
+            token.chmod(0o600)
+            endpoint = root / "endpoint.json"
+            endpoint.write_text('{"host":"127.0.0.1","port":1234,"token_path":"%s","instance_id":"i","epoch":"e","pid":%d,"pid_start_time":"%s"}' % (token, os.getpid(), _read_pid_start_time(os.getpid())), encoding="utf-8")
+            endpoint.chmod(0o600)
+            bridge = MCPBridge(endpoint)
+
+            with patch("agent_dev_platform.interfaces.mcp_bridge.request_json") as request:
+                for tool_name in ("resource_audit", "events"):
+                    with self.subTest(tool_name=tool_name):
+                        result = bridge.call(tool_name, {"action": "run_cancel", "run_id": "run_1"})
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["error"]["code"], "invalid_request")
+                request.assert_not_called()
+
     def test_capsule_refresh_is_sent_as_idempotent_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

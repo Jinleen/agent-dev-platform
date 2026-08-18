@@ -79,11 +79,12 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-007：MCP 参数可以覆盖服务端工具 action
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/interfaces/mcp_bridge.py:45`
 - **影响：** `arguments.action` 可以把声明的读取工具替换为其他 daemon action，形成 confused-deputy 风险。
 - **修复方向：** 拒绝调用方提交 `action`，或在合并参数后由服务端最后写入工具名；所有普通和 events 分支使用同一规则。
 - **回归要求：** 以 `resource_audit` 工具传入 `action=run_cancel` 时，必须拒绝请求或仍只执行 `resource_audit`。
+- **收敛证据：** MCP bridge 在所有分支前统一拒绝保留字段 `action`；`tests.test_mcp_bridge.MCPBridgeTests.test_tool_arguments_cannot_override_the_declared_action` 同时覆盖普通命令和 `events` 分支，并断言请求不会到达 daemon。
 
 #### CR-U8-008：内置 Provider 启动失败会永久占用幂等键
 
