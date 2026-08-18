@@ -374,6 +374,15 @@ class ControlServiceTests(unittest.TestCase):
             self.assertEqual(exported["package"]["workspace"]["workspace_id"], "ws")
             imported = service.execute_command({"action": "workspace_import", "command_id": "import", "package": exported["package"]})
             self.assertTrue(imported["rebind_required"])
+            with self.assertRaisesRegex(
+                CommandError, "requires repository_paths"
+            ):
+                service.execute_command({
+                    "action": "workspace_import",
+                    "command_id": "import-root-without-paths",
+                    "package": exported["package"],
+                    "workspace_knowledge_root": tmp,
+                })
 
     def test_worker_start_without_daemon_worker_configuration_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -65,19 +65,21 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-005：Learning 未落盘仍可标记为已物化
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/execution/learning.py:66`
 - **影响：** portable import 清空 `knowledge_root` 后，`materialize()` 会跳过文件写入但仍保存 `materialized=True`。
 - **修复方向：** 缺少有效知识根时明确失败；rebind 必须显式恢复并持久化 Project 或 Workspace 的知识根。
 - **回归要求：** 覆盖 export -> import -> rebind -> materialize，以及项目移动后不写入旧路径。
+- **收敛证据：** `LearningProposalService.materialize()` 现在要求 owner 具有已存在且非文件系统根目录的 `knowledge_root`，否则保持 proposal 未物化并明确失败；文件 fsync、rename、父目录 fsync 与 Proposal CAS 在同一串行写事务中完成。普通 rebind 与 portable imported rebind 会在同一 SQLite 事务中更新 Binding 和 Project knowledge root，即使 Binding 路径未变化也会修复缺失根；import API 可通过显式 `workspace_knowledge_root` 恢复 Workspace 根。`tests.test_learning_ownership` 覆盖缺根 fail closed、事务内 CAS 和持久化顺序，`tests.test_workspace_portability` 覆盖 export/import/rebind 后只向移动后的 Project 根写入 learning。
 
 #### CR-U8-006：GET events 忽略分页参数
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/http_server.py:71`
 - **影响：** `GET /v1/events` 丢弃 `page_size` 和 `cursor`，客户端无法通过 GET 读取后续页面。
 - **修复方向：** 只解析和转发受支持的分页字段，并继续由 ControlService 统一校验 cursor。
 - **回归要求：** 使用真实 HTTP socket 创建多页事件，验证 next cursor 无重复、无漏项。
+- **收敛证据：** authenticated `GET /v1/events` 仅接受单值 `page_size` 与 `cursor`，并将其转发给 ControlService 的统一 cursor 校验；未知、重复或空 cursor 参数均失败关闭。真实 daemon socket 测试以两条一页遍历全部事件，验证多页结果无重复且包含全部目标事件。
 
 #### CR-U8-007：MCP 参数可以覆盖服务端工具 action
 

@@ -13,9 +13,74 @@ from agent_dev_platform.config import Settings
 from agent_dev_platform.interfaces.daemon import Daemon, DaemonEndpoint, DaemonLockError
 from agent_dev_platform.http_server import create_authenticated_server
 from agent_dev_platform.control_service import ControlService
+from agent_dev_platform.control_plane.models import Event
 
 
 class DaemonApiTests(unittest.TestCase):
+    def test_get_events_paginates_without_duplicates_or_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = Settings(
+                db_path=str(root / "state.sqlite"), scripts_dir="scripts/remote",
+                http_host="127.0.0.1", http_port=0,
+                data_dir=str(root / "data"), token_path=str(root / "data" / "token"),
+                endpoint_path=str(root / "data" / "endpoint.json"),
+                daemon_lock_path=str(root / "data" / "daemon.lock"),
+            )
+            daemon = Daemon(settings)
+            endpoint = daemon.start()
+            self.addCleanup(daemon.stop)
+            assert daemon.service is not None
+            store = daemon.service.control_plane_store
+            expected = [f"event-http-page-{index}" for index in range(5)]
+            for event_id in expected:
+                store.append_event(Event(
+                    event_id=event_id, kind="http.pagination", entity_id=event_id,
+                    payload={},
+                ))
+            token = Path(endpoint.token_path).read_text(encoding="utf-8").strip()
+            cursor = None
+            observed: list[str] = []
+            page_lengths: list[int] = []
+
+            while True:
+                query = "page_size=2"
+                if cursor is not None:
+                    from urllib.parse import quote
+                    query += "&cursor=" + quote(cursor, safe="")
+                request = Request(
+                    f"http://{endpoint.host}:{endpoint.port}/v1/events?{query}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                with urlopen(request, timeout=5) as response:
+                    page = json.loads(response.read().decode("utf-8"))
+                page_lengths.append(len(page["events"]))
+                observed.extend(item["event_id"] for item in page["events"])
+                cursor = page["next_cursor"]
+                if cursor is None:
+                    break
+
+            self.assertEqual(len(observed), len(set(observed)))
+            self.assertTrue(set(expected).issubset(observed))
+            self.assertGreater(len(page_lengths), 1)
+            self.assertLessEqual(max(page_lengths), 2)
+            for invalid_query in (
+                "unknown=value",
+                "page_size=1&page_size=2",
+                "cursor=",
+            ):
+                with self.subTest(query=invalid_query), self.assertRaises(
+                    HTTPError
+                ) as invalid:
+                    urlopen(Request(
+                        f"http://{endpoint.host}:{endpoint.port}/v1/events?{invalid_query}",
+                        headers={"Authorization": f"Bearer {token}"},
+                    ), timeout=5)
+                self.assertEqual(invalid.exception.code, 400)
+                error = json.loads(invalid.exception.read().decode("utf-8"))
+                self.assertEqual(error["error"]["code"], "invalid_command")
+                invalid.exception.close()
+
     def test_daemon_state_remains_private_under_permissive_umask(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

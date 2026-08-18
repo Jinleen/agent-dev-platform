@@ -6,7 +6,7 @@ import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from agent_dev_platform.config import load_settings
 from agent_dev_platform.control_service import ControlService
@@ -55,7 +55,8 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
         if not getattr(self, "_request_slot", True):
             self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": {"code": "concurrency_limit", "message": "request concurrency limit reached"}})
             return
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         try:
             if not path.startswith("/v1/") and self.protect_legacy:
                 self.require_auth(required=True)
@@ -68,7 +69,22 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                     self.send_json(HTTPStatus.OK, self.service.capabilities())
                     return
                 if path == "/v1/events":
-                    self.send_json(HTTPStatus.OK, self.service.execute_command({"action": "events"}))
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    unsupported = set(query) - {"page_size", "cursor"}
+                    if unsupported:
+                        raise CommandError(
+                            "unsupported events query fields: "
+                            + ", ".join(sorted(unsupported))
+                        )
+                    if any(len(values) != 1 for values in query.values()):
+                        raise CommandError("events query fields must not be repeated")
+                    payload = {
+                        "action": "events",
+                        **{key: values[0] for key, values in query.items()},
+                    }
+                    self.send_json(
+                        HTTPStatus.OK, self.service.execute_command(payload)
+                    )
                     return
                 if path.startswith("/v1/runs/"):
                     run_id = path.removeprefix("/v1/runs/").strip("/")
@@ -96,6 +112,11 @@ class ControlRequestHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": {"code": "not_found", "message": str(exc)}})
             else:
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except CommandError as exc:
+            self.send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": {"code": exc.code, "message": str(exc)}},
+            )
         except (KeyError, ValueError) as exc:
             if path.startswith("/v1/"):
                 self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": {"code": "invalid_request", "message": str(exc)}})

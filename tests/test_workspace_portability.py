@@ -5,8 +5,16 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from agent_dev_platform.control_plane.models import Checkout, Project, ProjectBinding, Workspace
+from agent_dev_platform.control_plane.models import (
+    Checkout,
+    Project,
+    ProjectBinding,
+    WorkItem,
+    WorkItemStatus,
+    Workspace,
+)
 from agent_dev_platform.control_plane.sqlite_store import SQLiteControlPlaneStore
+from agent_dev_platform.execution.learning import LearningProposal, LearningProposalService
 from agent_dev_platform.workspace.discovery import WorkspaceDiscovery
 from agent_dev_platform.workspace.registry import WorkspaceRegistry
 
@@ -51,10 +59,26 @@ class WorkspacePortabilityTests(unittest.TestCase):
             rebound = destination_registry.rebind_imported(
                 imported,
                 {registered.repositories[0].repository_id: moved / "qml"},
+                workspace_knowledge_root=moved,
             )
+            rebound_project = destination_store.get(
+                Project, registered.projects[0].project_id
+            )
+            cleared_project = replace(
+                rebound_project,
+                knowledge_root=None,
+                revision=rebound_project.revision + 1,
+            )
+            self.assertTrue(destination_store.compare_and_set(
+                Project,
+                rebound_project.project_id,
+                rebound_project.revision,
+                cleared_project,
+            ))
             repeated = destination_registry.rebind_imported(
                 imported,
                 {registered.repositories[0].repository_id: moved / "qml"},
+                workspace_knowledge_root=moved,
             )
 
             self.assertEqual(rebound.workspace.workspace_id, registered.workspace.workspace_id)
@@ -72,6 +96,43 @@ class WorkspacePortabilityTests(unittest.TestCase):
             )
             self.assertEqual(repeated.bindings, rebound.bindings)
             self.assertEqual(len(destination_store.query(Checkout)), 0)
+            rebound_project = destination_store.get(
+                Project, registered.projects[0].project_id
+            )
+            self.assertEqual(
+                rebound_project.knowledge_root, str((moved / "qml").resolve())
+            )
+            self.assertEqual(
+                destination_store.get(Workspace, "workspace_1").knowledge_root,
+                str(moved.resolve()),
+            )
+
+            destination_store.save(WorkItem(
+                work_item_id="learning_work", title="learn",
+                task_contract_id="learning_contract", work_type="learning",
+                status=WorkItemStatus.READY,
+            ))
+            learning = LearningProposalService(destination_store)
+            proposal = learning.create(LearningProposal(
+                title="portable finding", content="moved safely",
+                owner_scope="project", owner_id=rebound_project.project_id,
+                source_ids=("portable-test",),
+                target_path="docs/solutions/portable.md",
+            ))
+            approved = learning.approve(
+                proposal.proposal_id, work_item_id="learning_work"
+            )
+            learning.materialize(
+                approved.proposal_id,
+                target_scope="project",
+                work_item_id="learning_work",
+            )
+            self.assertTrue(
+                (moved / "qml/docs/solutions/portable.md").is_file()
+            )
+            self.assertFalse(
+                (original / "qml/docs/solutions/portable.md").exists()
+            )
 
     def test_import_rejects_absolute_paths_and_secret_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

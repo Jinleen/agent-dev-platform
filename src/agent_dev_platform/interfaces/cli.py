@@ -129,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     imported = sub.add_parser("workspace-import")
     imported.add_argument("package_file")
     imported.add_argument("--repository-path", action="append", default=[])
+    imported.add_argument("--workspace-knowledge-root")
     imported.add_argument("--endpoint")
     for command_name in ("run-create", "run-start", "run-pause", "run-resume", "run-cancel", "work-item-retry", "context-compile", "context-get", "worker-start"):
         item = sub.add_parser(command_name)
@@ -277,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
                 paths[repository_id] = path
             if paths:
                 payload["repository_paths"] = paths
+            if args.workspace_knowledge_root is not None:
+                payload["workspace_knowledge_root"] = args.workspace_knowledge_root
         elif args.command == "run-freeze":
             payload.update(run_id=args.run_id, revision=args.revision)
         elif args.command in {"dag", "blockers"}:

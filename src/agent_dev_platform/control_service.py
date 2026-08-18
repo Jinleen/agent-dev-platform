@@ -412,9 +412,9 @@ class ControlService:
         if page_size <= 0 or page_size > 200:
             raise CommandError("page_size must be between 1 and 200")
         cursor = payload.get("cursor")
-        if not cursor:
+        if cursor is None:
             return page_size, None
-        if not isinstance(cursor, str):
+        if not isinstance(cursor, str) or not cursor:
             raise CommandError("invalid cursor")
         try:
             padded = cursor + "=" * (-len(cursor) % 4)
@@ -427,7 +427,7 @@ class ControlService:
         return page_size, decoded["after"]
 
     @staticmethod
-    def _next_page_cursor(*, action: str, scope: Mapping[str, Any] | None, page_size: int, after: str | None, has_more: bool) -> str | None:
+    def _next_page_cursor(*, action: str, scope: Mapping[str, Any] | None, after: str | None, has_more: bool) -> str | None:
         if not has_more or after is None:
             return None
         encoded = {"scope": {"action": action, **dict(scope or {})}, "after": after, "issued_at": int(time.time())}
@@ -447,7 +447,7 @@ class ControlService:
             except KeyError as exc:
                 raise CommandError("invalid cursor") from exc
             selected = events[:page_size]
-            next_cursor = self._next_page_cursor(action=action, scope={}, page_size=page_size, after=selected[-1].event_id if selected else None, has_more=len(events) > page_size)
+            next_cursor = self._next_page_cursor(action=action, scope={}, after=selected[-1].event_id if selected else None, has_more=len(events) > page_size)
             return {"events": [event.to_dict() for event in selected], "next_cursor": next_cursor}
         if action == "run_items":
             run_id = str(self._required(payload, "run_id"))
@@ -483,7 +483,7 @@ class ControlService:
             page_size, after = self._page_cursor(payload, action=action, scope={})
             artifacts = store.query_page(Artifact, page_size=page_size, after_entity_id=after)  # type: ignore[attr-defined]
             selected = artifacts[:page_size]
-            next_cursor = self._next_page_cursor(action=action, scope={}, page_size=page_size, after=selected[-1].artifact_id if selected else None, has_more=len(artifacts) > page_size)
+            next_cursor = self._next_page_cursor(action=action, scope={}, after=selected[-1].artifact_id if selected else None, has_more=len(artifacts) > page_size)
             return {"artifacts": [artifact.to_dict() for artifact in selected], "next_cursor": next_cursor}
         if action == "resource_audit":
             from agent_dev_platform.workspace.audit import audit_resources
@@ -549,11 +549,34 @@ class ControlService:
             if not isinstance(raw_paths, Mapping):
                 raise CommandError("repository_paths must be an object")
             if raw_paths:
-                registered = registry.rebind_imported(imported, {str(k): str(v) for k, v in raw_paths.items()})
+                workspace_knowledge_root = payload.get("workspace_knowledge_root")
+                if (
+                    workspace_knowledge_root is not None
+                    and (
+                        not isinstance(workspace_knowledge_root, str)
+                        or not workspace_knowledge_root.strip()
+                    )
+                ):
+                    raise CommandError("workspace_knowledge_root must be a path string")
+                registered = registry.rebind_imported(
+                    imported,
+                    {str(k): str(v) for k, v in raw_paths.items()},
+                    workspace_knowledge_root=workspace_knowledge_root,
+                )
                 bindings = [item.to_dict() for item in registered.bindings]
+                workspace = registered.workspace
+                repositories = registered.repositories
+                projects = registered.projects
             else:
+                if payload.get("workspace_knowledge_root") is not None:
+                    raise CommandError(
+                        "workspace_knowledge_root requires repository_paths"
+                    )
                 bindings = []
-            return {"workspace": imported.workspace.to_dict(), "repositories": [item.to_dict() for item in imported.repositories], "projects": [item.to_dict() for item in imported.projects], "bindings": bindings, "rebind_required": not bool(raw_paths)}
+                workspace = imported.workspace
+                repositories = imported.repositories
+                projects = imported.projects
+            return {"workspace": workspace.to_dict(), "repositories": [item.to_dict() for item in repositories], "projects": [item.to_dict() for item in projects], "bindings": bindings, "rebind_required": not bool(raw_paths)}
         if action == "workspace_rebind":
             binding_id = str(self._required(payload, "binding_id"))
             if "revision" not in payload:

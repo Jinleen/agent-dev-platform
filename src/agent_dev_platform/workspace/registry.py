@@ -304,7 +304,8 @@ class WorkspaceRegistry:
         self, binding: ProjectBinding, repository_path: str | Path
     ) -> ProjectBinding:
         resolved = self._validate_rebind(binding, repository_path)
-        return self._commit_rebind(binding, resolved)
+        with self.store.transaction():
+            return self._commit_rebind(binding, resolved)
 
     def _validate_rebind(
         self, binding: ProjectBinding, repository_path: str | Path
@@ -330,17 +331,32 @@ class WorkspaceRegistry:
     def _commit_rebind(
         self, binding: ProjectBinding, resolved: Path
     ) -> ProjectBinding:
+        project = self.store.get(Project, binding.project_id)
+        project_root = (resolved / project.relative_root).resolve()
+        if project.knowledge_root != str(project_root):
+            updated_project = replace(
+                project,
+                knowledge_root=str(project_root),
+                revision=project.revision + 1,
+            )
+            if not self.store.compare_and_set(
+                Project,
+                project.project_id,
+                project.revision,
+                updated_project,
+            ):
+                raise SnapshotConflict(f"project changed concurrently: {project.project_id}")
         if binding.absolute_path == str(resolved):
             return binding
-        updated = binding.rebind(str(resolved))
+        updated_binding = binding.rebind(str(resolved))
         if not self.store.compare_and_set(
             ProjectBinding,
             binding.binding_id,
             binding.revision,
-            updated,
+            updated_binding,
         ):
-            raise RuntimeError(f"binding changed concurrently: {binding.binding_id}")
-        return updated
+            raise SnapshotConflict(f"binding changed concurrently: {binding.binding_id}")
+        return updated_binding
 
     def export_workspace(self, workspace_id: str) -> dict[str, Any]:
         workspace = self.store.get(Workspace, workspace_id)
@@ -441,7 +457,24 @@ class WorkspaceRegistry:
         self,
         imported: ImportedWorkspace,
         repository_paths: Mapping[str, str | Path],
+        *,
+        workspace_knowledge_root: str | Path | None = None,
     ) -> RegisteredWorkspace:
+        resolved_knowledge_root: Path | None = None
+        if workspace_knowledge_root is not None:
+            if (
+                isinstance(workspace_knowledge_root, str)
+                and not workspace_knowledge_root.strip()
+            ):
+                raise ValueError("workspace knowledge root must be a non-root directory")
+            resolved_knowledge_root = Path(
+                workspace_knowledge_root
+            ).expanduser().resolve()
+            if (
+                resolved_knowledge_root == Path(resolved_knowledge_root.anchor)
+                or not resolved_knowledge_root.is_dir()
+            ):
+                raise ValueError("workspace knowledge root must be a non-root directory")
         prepared: list[tuple[ProjectBinding, ProjectBinding | None, Path]] = []
         for record in imported.binding_records:
             repository_id = record.repository_id
@@ -485,17 +518,36 @@ class WorkspaceRegistry:
         bindings: list[ProjectBinding] = []
         with self.store.transaction():
             for binding, existing, resolved in prepared:
-                if existing is not None and existing.absolute_path == str(resolved):
-                    bindings.append(existing)
-                    continue
                 if existing is None:
                     self.store.save(binding)
                     existing = binding
                 bindings.append(self._commit_rebind(existing, resolved))
+            workspace = self.store.get(Workspace, imported.workspace.workspace_id)
+            if resolved_knowledge_root is not None:
+                if workspace.knowledge_root != str(resolved_knowledge_root):
+                    updated_workspace = replace(
+                        workspace,
+                        knowledge_root=str(resolved_knowledge_root),
+                        revision=workspace.revision + 1,
+                    )
+                    if not self.store.compare_and_set(
+                        Workspace,
+                        workspace.workspace_id,
+                        workspace.revision,
+                        updated_workspace,
+                    ):
+                        raise SnapshotConflict(
+                            f"workspace changed concurrently: {workspace.workspace_id}"
+                        )
+                    workspace = updated_workspace
+            projects = tuple(
+                self.store.get(Project, project.project_id)
+                for project in imported.projects
+            )
         return RegisteredWorkspace(
-            imported.workspace,
+            workspace,
             imported.repositories,
-            imported.projects,
+            projects,
             tuple(bindings),
         )
 
