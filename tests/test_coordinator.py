@@ -1,7 +1,10 @@
 import tempfile
 import unittest
+import signal
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_dev_platform.control_plane.coordinator import Coordinator
 from agent_dev_platform.control_plane.models import (
@@ -202,7 +205,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.store.get(Attempt, attempt.attempt_id).status.value, "failed")
         self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RETRYABLE)
 
-    def test_provider_stop_failure_still_finalizes_identity_and_handle(self) -> None:
+    def test_provider_stop_failure_preserves_cleanup_ownership_until_retry_succeeds(self) -> None:
         contract = self._contract()
         run = Run(workspace_id="workspace_1", title="stop failure", run_id="run_stop_failure")
         item = WorkItem(work_item_id="work_stop_failure", title="implement", task_contract_id=contract.contract_id, run_id=run.run_id)
@@ -218,17 +221,79 @@ class CoordinatorTests(unittest.TestCase):
             sandbox=WorkerSandbox(checkout_root="/tmp/checkout", read_roots=("/tmp/checkout",), writable_roots=("/tmp/checkout/src",)),
             fencing_token=self.token,
         )
-        provider = FakeWorkerProvider(scenarios={attempt.attempt_id: FakeWorkerScenario.success(patch=b"patch")})
+        provider = FakeWorkerProvider(scenarios={attempt.attempt_id: FakeWorkerScenario.failure()})
         handle = self.coordinator.start_attempt_with_provider(attempt.attempt_id, request, provider)
+        original_stop = provider.stop
         provider.stop = lambda _handle: (_ for _ in ()).throw(RuntimeError("stop failed"))  # type: ignore[method-assign]
-        accepted = self.coordinator.reconcile_provider_attempt(handle, provider)
-        self.assertEqual(accepted.status.value, "output_accepted")
-        self.assertNotIn(attempt.attempt_id, self.coordinator._provider_handles)
+
+        pending = self.coordinator.reconcile_provider_attempt(handle, provider)
+
+        self.assertEqual(pending.status, AttemptStatus.RUNNING)
+        self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RUNNING)
+        self.assertIsNotNone(self.store.active_lease(item.work_item_id))
+        self.assertIn(attempt.attempt_id, self.coordinator._provider_handles)
+        with self.assertRaisesRegex(ValueError, "only retryable"):
+            self.coordinator.retry(item.work_item_id)
         identity = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": attempt.attempt_id})[0]
-        self.assertEqual(identity.provider_state, "completed")
+        self.assertEqual(identity.provider_state, "cleanup_pending")
         self.assertTrue(any(event.kind == "provider.stop_failed" for event in self.store.events()))
 
-    def test_watchdog_interrupt_failure_still_times_out_local_state(self) -> None:
+        provider.stop = original_stop  # type: ignore[method-assign]
+        failed = self.coordinator.reconcile_provider_attempt(handle, provider)
+
+        self.assertEqual(failed.status, AttemptStatus.FAILED)
+        self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RETRYABLE)
+        self.assertIsNone(self.store.active_lease(item.work_item_id))
+        self.assertNotIn(attempt.attempt_id, self.coordinator._provider_handles)
+        identity = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": attempt.attempt_id})[0]
+        self.assertEqual(identity.provider_state, "failed")
+
+    def test_restart_reaps_cleanup_pending_process_before_allowing_retry(self) -> None:
+        contract = self._contract()
+        run = Run(workspace_id="workspace_1", title="cleanup restart", run_id="run_cleanup_restart")
+        item = WorkItem(work_item_id="work_cleanup_restart", title="implement", task_contract_id=contract.contract_id, run_id=run.run_id)
+        self.coordinator.create_run(run, (contract,), (item,))
+        self.coordinator.start_run(run.run_id)
+        lease = self.coordinator.claim(run.run_id, {item.work_item_id: self._bundle()}, holder="worker")[0]
+        attempt = self.store.get(Attempt, lease.attempt_id)
+        bundle = self._bundle()
+        request = WorkerRequest(
+            attempt_id=attempt.attempt_id, work_item_id=item.work_item_id, base_sha="base",
+            context_bundle=bundle, instruction_manifest=bundle.instruction_manifest,
+            output_schema={"type": "object"},
+            sandbox=WorkerSandbox(checkout_root="/tmp/checkout", read_roots=("/tmp/checkout",), writable_roots=("/tmp/checkout/src",)),
+            fencing_token=self.token,
+        )
+        provider = FakeWorkerProvider(scenarios={attempt.attempt_id: FakeWorkerScenario.failure()})
+        handle = self.coordinator.start_attempt_with_provider(attempt.attempt_id, request, provider)
+        provider.stop = lambda _handle: (_ for _ in ()).throw(RuntimeError("stop failed"))  # type: ignore[method-assign]
+        self.coordinator.reconcile_provider_attempt(handle, provider)
+        identity = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": attempt.attempt_id})[0]
+        identity = replace(identity, pid=4242, pid_start_time="123", revision=identity.revision + 1)
+        self.store.save_fenced(identity, expected_revision=identity.revision - 1, fencing_token=self.token)
+        persisted = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": attempt.attempt_id})[0]
+        self.assertEqual(persisted.provider_state, "cleanup_pending")
+        self.assertEqual(persisted.pid, 4242)
+        self.assertEqual(persisted.metadata["cleanup_target_state"], "failed")
+
+        new_token = self.store.activate_daemon("daemon_2", "epoch_2")
+        recovered = Coordinator(self.store, Scheduler(self.store), fencing_token=new_token, daemon_epoch="epoch_2")
+        with (
+            patch.object(recovered, "_process_identity_matches", side_effect=(True, False, False)),
+            patch("agent_dev_platform.control_plane.coordinator.os.getpgid", return_value=4242),
+            patch("agent_dev_platform.control_plane.coordinator.os.killpg") as killpg,
+        ):
+            live = recovered.recover_persisted_providers(lambda _name: None)
+
+        self.assertEqual(live, ())
+        killpg.assert_called_once_with(4242, signal.SIGTERM)
+        identity = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": attempt.attempt_id})[0]
+        self.assertEqual(identity.provider_state, "failed")
+        recovered.recover_run(run.run_id, force_stale=True, live_attempt_ids=live)
+        self.assertEqual(self.store.get(Attempt, attempt.attempt_id).status, AttemptStatus.TIMED_OUT)
+        self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RETRYABLE)
+
+    def test_watchdog_interrupt_and_stop_failure_preserve_cleanup_ownership(self) -> None:
         contract = self._contract()
         run = Run(workspace_id="workspace_1", title="watchdog", run_id="run_watchdog")
         item = WorkItem(work_item_id="work_watchdog", title="implement", task_contract_id=contract.contract_id, run_id=run.run_id)
@@ -256,11 +321,60 @@ class CoordinatorTests(unittest.TestCase):
 
         outcomes = self.coordinator.maintenance_tick()
 
+        self.assertEqual(outcomes[0]["status"], "cleanup_pending")
+        self.assertEqual(self.store.get(Attempt, attempt.attempt_id).status, AttemptStatus.RUNNING)
+        self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RUNNING)
+        self.assertIsNotNone(self.store.active_lease(item.work_item_id))
+        self.assertIn(attempt.attempt_id, self.coordinator._provider_handles)
+        identity = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": attempt.attempt_id})[0]
+        self.assertEqual(identity.provider_state, "cleanup_pending")
+        self.assertTrue(any(event.kind == "provider.watchdog_interrupt_failed" for event in self.store.events()))
+
+        provider.interrupt = FakeWorkerProvider.interrupt.__get__(provider, InterruptFailureProvider)  # type: ignore[method-assign]
+        outcomes = self.coordinator.maintenance_tick()
+
         self.assertEqual(outcomes[0]["status"], "timed_out")
         self.assertEqual(self.store.get(Attempt, attempt.attempt_id).status, AttemptStatus.TIMED_OUT)
         self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RETRYABLE)
         self.assertIsNone(self.store.active_lease(item.work_item_id))
-        self.assertTrue(any(event.kind == "provider.watchdog_interrupt_failed" for event in self.store.events()))
+        self.assertNotIn(attempt.attempt_id, self.coordinator._provider_handles)
+
+    def test_expired_lease_does_not_allow_retry_until_provider_cleanup_succeeds(self) -> None:
+        contract = self._contract()
+        run = Run(workspace_id="workspace_1", title="lease cleanup", run_id="run_lease_cleanup")
+        item = WorkItem(work_item_id="work_lease_cleanup", title="implement", task_contract_id=contract.contract_id, run_id=run.run_id)
+        self.coordinator.create_run(run, (contract,), (item,))
+        self.coordinator.start_run(run.run_id)
+        lease = self.coordinator.claim(run.run_id, {item.work_item_id: self._bundle()}, holder="worker")[0]
+        attempt = self.store.get(Attempt, lease.attempt_id)
+        bundle = self._bundle()
+        request = WorkerRequest(
+            attempt_id=attempt.attempt_id, work_item_id=item.work_item_id, base_sha="base",
+            context_bundle=bundle, instruction_manifest=bundle.instruction_manifest,
+            output_schema={"type": "object"},
+            sandbox=WorkerSandbox(checkout_root="/tmp/checkout", read_roots=("/tmp/checkout",), writable_roots=("/tmp/checkout/src",)),
+            fencing_token=self.token,
+        )
+        provider = FakeWorkerProvider(scenarios={attempt.attempt_id: FakeWorkerScenario(status=ProviderResultStatus.RUNNING)})
+        self.coordinator.start_attempt_with_provider(attempt.attempt_id, request, provider)
+        original_stop = provider.stop
+        provider.stop = lambda _handle: (_ for _ in ()).throw(RuntimeError("stop failed"))  # type: ignore[method-assign]
+
+        outcomes = self.coordinator.maintenance_tick(now=lease.expires_at + timedelta(seconds=1))
+
+        self.assertTrue(any(outcome["status"] == "cleanup_pending" for outcome in outcomes))
+        self.assertEqual(self.store.get(Attempt, attempt.attempt_id).status, AttemptStatus.RUNNING)
+        self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RUNNING)
+        self.assertIsNotNone(self.store.active_lease(item.work_item_id))
+        with self.assertRaisesRegex(ValueError, "only retryable"):
+            self.coordinator.retry(item.work_item_id)
+
+        provider.stop = original_stop  # type: ignore[method-assign]
+        self.coordinator.maintenance_tick(now=lease.expires_at + timedelta(seconds=2))
+
+        self.assertEqual(self.store.get(Attempt, attempt.attempt_id).status, AttemptStatus.TIMED_OUT)
+        self.assertEqual(self.store.get(WorkItem, item.work_item_id).status, WorkItemStatus.RETRYABLE)
+        self.assertIsNone(self.store.active_lease(item.work_item_id))
 
     def test_run_becomes_succeeded_after_last_workflow_stage(self) -> None:
         run = Run(workspace_id="workspace_1", title="terminal", run_id="run_terminal")

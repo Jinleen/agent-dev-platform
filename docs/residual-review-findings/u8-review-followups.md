@@ -47,11 +47,12 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-003：Provider 停止失败后丢失清理所有权
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/control_plane/coordinator.py:190`
 - **影响：** `provider.stop()` 失败后仍把 durable identity 标记为终态并删除内存 handle；仍存活的外部进程可能与新 Attempt 并行。
 - **修复方向：** 持久化 `cleanup_pending`，保留可验证的 PID/start-time，并只在确认进程退出后释放 Lease 和允许重试。
 - **回归要求：** 覆盖 stop/interrupt 同时失败、禁止并发 retry、daemon 重启后继续安全回收。
+- **收敛证据：** Coordinator 在 stop 失败时持久化 `cleanup_pending` 和目标终态并保留 handle；Lease 过期与 watchdog 都先确认外部清理，失败时 WorkItem 保持非 retryable。恢复路径仅凭匹配的 PID/start-time 执行进程组 reaper，清理完成后才允许 stale recovery。`tests.test_coordinator` 覆盖普通 stop 失败、interrupt/stop 双失败、Lease 过期以及 daemon 重启安全回收。
 
 #### CR-U8-004：串行阻塞 Provider 轮询可能造成 Lease 饥饿
 

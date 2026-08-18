@@ -169,12 +169,31 @@ class Coordinator:
             )
         return str(committed[0].commit_sha)
 
-    def _stop_provider_handle(self, provider: WorkerProvider, handle: ProviderHandle, *, state: str) -> None:
-        """Stop an external provider while always finalizing local ownership."""
+    def _mark_provider_cleanup_pending(self, handle: ProviderHandle, *, target_state: str) -> None:
+        identities = self.store.query(ProviderExecutionIdentity, filters={"attempt_id": handle.attempt_id})
+        if not identities:
+            return
+        current = identities[0]
+        pending = current.update_state(
+            "cleanup_pending", daemon_epoch=self.daemon_epoch,
+            fencing_token=self.fencing_token,
+        )
+        pending = replace(
+            pending,
+            metadata={**dict(pending.metadata), "cleanup_target_state": target_state},
+        )
+        self.store.save_fenced(
+            pending, expected_revision=current.revision,
+            fencing_token=self.fencing_token,
+        )
+
+    def _stop_provider_handle(self, provider: WorkerProvider, handle: ProviderHandle, *, state: str) -> bool:
+        """Stop a provider without surrendering ownership while cleanup is uncertain."""
         try:
             provider.stop(handle)
         except Exception as exc:
             try:
+                self._mark_provider_cleanup_pending(handle, target_state=state)
                 self.store.append_event_fenced(
                     Event(
                         kind="provider.stop_failed",
@@ -185,23 +204,25 @@ class Coordinator:
                 )
             except Exception:
                 pass
-        finally:
+            return False
+        try:
+            self._update_provider_identity(handle.attempt_id, state)
+        except Exception as exc:
             try:
-                self._update_provider_identity(handle.attempt_id, state)
-            except Exception as exc:
-                try:
-                    self.store.append_event_fenced(
-                        Event(
-                            kind="provider.identity_terminal_update_failed",
-                            entity_id=handle.attempt_id,
-                            payload={"state": state, "reason": type(exc).__name__},
-                        ),
-                        fencing_token=self.fencing_token,
-                    )
-                except Exception:
-                    pass
-            self._provider_handles.pop(handle.attempt_id, None)
-            self._provider_started_at.pop(handle.attempt_id, None)
+                self.store.append_event_fenced(
+                    Event(
+                        kind="provider.identity_terminal_update_failed",
+                        entity_id=handle.attempt_id,
+                        payload={"state": state, "reason": type(exc).__name__},
+                    ),
+                    fencing_token=self.fencing_token,
+                )
+            except Exception:
+                pass
+            return False
+        self._provider_handles.pop(handle.attempt_id, None)
+        self._provider_started_at.pop(handle.attempt_id, None)
+        return True
 
     def mark_integration_succeeded(self, work_item_id: str, integration: IntegrationResult, *, verification_evidence_digest: str, verification_passed: bool = True) -> WorkItem:
         item = self.store.get(WorkItem, work_item_id)
@@ -455,8 +476,8 @@ class Coordinator:
         try:
             result = provider.reconcile(handle)
         except Exception:
-            self._fail_provider_attempt(handle.attempt_id)
-            self._stop_provider_handle(provider, handle, state="failed")
+            if self._stop_provider_handle(provider, handle, state="failed"):
+                self._fail_provider_attempt(handle.attempt_id)
             self.store.append_event_fenced(Event(kind="provider.reconcile_failed", entity_id=handle.attempt_id, payload={"reason": "provider_exception"}), fencing_token=self.fencing_token)
             raise
         for provider_event in result.events:
@@ -485,8 +506,8 @@ class Coordinator:
                     raise ValueError("provider artifact provenance does not match attempt")
                 accepted = self.accept_output(handle.attempt_id, result.artifacts, handoff=result.handoff)
             except ValueError:
-                self._fail_provider_attempt(handle.attempt_id)
-                self._stop_provider_handle(provider, handle, state="failed")
+                if self._stop_provider_handle(provider, handle, state="failed"):
+                    self._fail_provider_attempt(handle.attempt_id)
                 raise
             self._stop_provider_handle(provider, handle, state="completed")
             return accepted
@@ -499,6 +520,8 @@ class Coordinator:
                 ProviderResultStatus.BLOCKED: AttemptStatus.FAILED,
             }.get(result.status)
             if target is not None:
+                if not self._stop_provider_handle(provider, handle, state=result.status.value):
+                    return attempt
                 updated = attempt.transition(target)
                 self.store.save_fenced(updated, expected_revision=attempt.revision, fencing_token=self.fencing_token)
                 lease = self.store.active_lease(attempt.work_item_id)
@@ -511,7 +534,6 @@ class Coordinator:
                 elif item.status in {WorkItemStatus.RUNNING, WorkItemStatus.LEASED, WorkItemStatus.AWAITING_APPROVAL}:
                     retryable = item.transition(WorkItemStatus.RETRYABLE)
                     self.store.save_fenced(retryable, expected_revision=item.revision, fencing_token=self.fencing_token)
-                self._stop_provider_handle(provider, handle, state=result.status.value)
                 return updated
         return attempt
 
@@ -699,6 +721,40 @@ class Coordinator:
         """
         live: list[str] = []
         for identity in self.store.query(ProviderExecutionIdentity):
+            if identity.provider_state == "cleanup_pending":
+                try:
+                    target_state = str(identity.metadata.get("cleanup_target_state") or "")
+                    if target_state in {"", "running", "started", "cleanup_pending"}:
+                        raise ValueError("cleanup target state is invalid")
+                    if identity.pid is None or not identity.pid_start_time:
+                        raise PermissionError("cleanup identity has no provable process identity")
+                    self._reap_resumed_provider_process(identity)
+                    self._update_provider_identity(identity.attempt_id, target_state)
+                    self.store.append_event_fenced(
+                        Event(
+                            kind="provider.cleanup_completed",
+                            entity_id=identity.attempt_id,
+                            payload={"state": target_state, "recovered": True},
+                        ),
+                        fencing_token=self.fencing_token,
+                    )
+                except Exception as exc:
+                    try:
+                        attempt = self.store.get(Attempt, identity.attempt_id)
+                        lease = self.store.active_lease(attempt.work_item_id)
+                        if attempt.status is AttemptStatus.RUNNING and lease is not None and lease.attempt_id == attempt.attempt_id:
+                            live.append(attempt.attempt_id)
+                    except KeyError:
+                        pass
+                    self.store.append_event_fenced(
+                        Event(
+                            kind="provider.cleanup_blocked",
+                            entity_id=identity.attempt_id,
+                            payload={"reason": type(exc).__name__, "recovered": True},
+                        ),
+                        fencing_token=self.fencing_token,
+                    )
+                continue
             if identity.provider_state not in {"running", "started"}:
                 continue
             try:
@@ -752,22 +808,36 @@ class Coordinator:
         with self._maintenance_lock:
             now = now or self.scheduler.clock()
             outcomes: list[dict[str, str]] = []
+            cleanup_pending_attempts: set[str] = set()
+            expirable_attempt_ids: set[str] = set()
+            for lease in self.store.query(Lease):
+                if lease.status is not LeaseStatus.ACTIVE or lease.expires_at > now:
+                    continue
+                entry = self._provider_handles.get(lease.attempt_id)
+                if entry is None:
+                    expirable_attempt_ids.add(lease.attempt_id)
+                    continue
+                provider, handle = entry
+                if self._stop_provider_handle(provider, handle, state="timed_out"):
+                    expirable_attempt_ids.add(lease.attempt_id)
+                    continue
+                cleanup_pending_attempts.add(lease.attempt_id)
+                outcomes.append({
+                    "attempt_id": lease.attempt_id,
+                    "status": "cleanup_pending",
+                    "reason": "lease_expired",
+                })
             expired = self.scheduler.expire_leases(
                 now=now,
                 fencing_token=self.fencing_token,
+                attempt_ids=expirable_attempt_ids,
             )
             for lease in expired:
-                entry = self._provider_handles.get(lease.attempt_id)
-                if entry is not None:
-                    provider, handle = entry
-                    try:
-                        self._stop_provider_handle(provider, handle, state="timed_out")
-                    except Exception as exc:
-                        outcomes.append({"attempt_id": lease.attempt_id, "status": "blocked", "reason": type(exc).__name__})
-                    else:
-                        outcomes.append({"attempt_id": lease.attempt_id, "status": "timed_out"})
+                outcomes.append({"attempt_id": lease.attempt_id, "status": "timed_out"})
             renew_before = max(1.0, float(self.scheduler.lease_seconds) / 3.0)
             for attempt_id, (provider, handle) in tuple(self._provider_handles.items()):
+                if attempt_id in cleanup_pending_attempts:
+                    continue
                 try:
                     started_at = self._provider_started_at.get(attempt_id)
                     if started_at is not None:
@@ -789,7 +859,13 @@ class Coordinator:
                                     )
                                 except Exception:
                                     pass
-                            self._stop_provider_handle(provider, handle, state="timed_out")
+                            if not self._stop_provider_handle(provider, handle, state="timed_out"):
+                                outcomes.append({
+                                    "attempt_id": attempt_id,
+                                    "status": "cleanup_pending",
+                                    "reason": "provider_watchdog",
+                                })
+                                continue
                             attempt = self.store.get(Attempt, attempt_id)
                             if attempt.status is AttemptStatus.RUNNING:
                                 timed_out = attempt.transition(AttemptStatus.TIMED_OUT)
