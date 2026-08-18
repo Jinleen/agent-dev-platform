@@ -15,6 +15,7 @@ import os
 import signal
 import threading
 import time
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -37,7 +38,14 @@ from .models import (
 )
 from .scheduler import DAGValidationError, Scheduler
 from .sqlite_store import SQLiteControlPlaneStore, SnapshotConflict
-from agent_dev_platform.execution.providers.base import ProviderHandle, ProviderResultStatus, WorkerProvider, WorkerRequest, WorkerSandbox
+from agent_dev_platform.execution.providers.base import (
+    ProviderHandle,
+    ProviderResultStatus,
+    ProviderStartError,
+    WorkerProvider,
+    WorkerRequest,
+    WorkerSandbox,
+)
 
 
 class ProviderStartFailure(RuntimeError):
@@ -46,6 +54,12 @@ class ProviderStartFailure(RuntimeError):
     def __init__(self, message: str, *, confirmed: bool = False) -> None:
         super().__init__(message)
         self.confirmed = confirmed
+
+
+class ProviderStartRecoveryStatus(StrEnum):
+    NOT_APPLICABLE = "not_applicable"
+    CLEANUP_PENDING = "cleanup_pending"
+    CLEANED = "cleaned"
 
 
 class Coordinator:
@@ -224,6 +238,58 @@ class Coordinator:
         self._provider_handles.pop(handle.attempt_id, None)
         self._provider_started_at.pop(handle.attempt_id, None)
         return True
+
+    def retry_provider_start_cleanup(self, attempt_id: str) -> bool:
+        """Finish an uncertain startup cleanup before any replacement Attempt."""
+
+        with self._maintenance_lock:
+            return self._retry_provider_start_cleanup_unlocked(attempt_id)
+
+    def _retry_provider_start_cleanup_unlocked(self, attempt_id: str) -> bool:
+        entry = self._provider_handles.get(attempt_id)
+        if entry is None:
+            return False
+        provider, handle = entry
+        if handle.metadata.get("start_failure_cleanup") is not True:
+            return False
+        if not self._stop_provider_handle(provider, handle, state="failed"):
+            return False
+        self._fail_provider_attempt(attempt_id)
+        self.store.append_event_fenced(
+            Event(
+                kind="provider.start_cleanup_completed",
+                entity_id=attempt_id,
+                payload={"phase": str(handle.metadata.get("start_failure_phase") or "unknown")},
+            ),
+            fencing_token=self.fencing_token,
+        )
+        return True
+
+    def reconcile_provider_start_cleanup(
+        self, work_item_id: str
+    ) -> ProviderStartRecoveryStatus:
+        """Reconcile only the cleanup protocol for a pending worker start."""
+
+        lease = self.store.active_lease(work_item_id)
+        if lease is not None:
+            handle = self.active_provider_handle(lease.attempt_id)
+            if handle is None or handle.metadata.get("start_failure_cleanup") is not True:
+                return ProviderStartRecoveryStatus.NOT_APPLICABLE
+            if self.retry_provider_start_cleanup(lease.attempt_id):
+                return ProviderStartRecoveryStatus.CLEANED
+            return ProviderStartRecoveryStatus.CLEANUP_PENDING
+        attempts = self.store.query(Attempt, filters={"work_item_id": work_item_id})
+        for attempt in reversed(attempts):
+            identities = self.store.query(
+                ProviderExecutionIdentity,
+                filters={"attempt_id": attempt.attempt_id, "provider_state": "failed"},
+            )
+            if any(
+                identity.metadata.get("start_failure_cleanup") is True
+                for identity in identities
+            ):
+                return ProviderStartRecoveryStatus.CLEANED
+        return ProviderStartRecoveryStatus.NOT_APPLICABLE
 
     def mark_integration_succeeded(self, work_item_id: str, integration: IntegrationResult, *, verification_evidence_digest: str, verification_passed: bool = True) -> WorkItem:
         item = self.store.get(WorkItem, work_item_id)
@@ -432,21 +498,59 @@ class Coordinator:
                 raise PermissionError("provider request fencing token changed before start")
             handle = provider.start(request)
         except Exception as exc:
-            attempt = self.store.get(Attempt, attempt_id)
-            if attempt.status is AttemptStatus.RUNNING:
-                failed = attempt.transition(AttemptStatus.FAILED)
-                self.store.save_fenced(failed, expected_revision=attempt.revision, fencing_token=self.fencing_token)
-                item = self.store.get(WorkItem, attempt.work_item_id)
-                if item.status in {WorkItemStatus.RUNNING, WorkItemStatus.LEASED, WorkItemStatus.AWAITING_APPROVAL}:
-                    retryable = item.transition(WorkItemStatus.RETRYABLE)
-                    self.store.save_fenced(retryable, expected_revision=item.revision, fencing_token=self.fencing_token)
-                lease = self.store.active_lease(item.work_item_id)
-                if lease is not None and lease.attempt_id == attempt_id:
-                    self.store.release_lease(lease.release(), expected_revision=lease.revision, fencing_token=self.fencing_token)
-            self.store.append_event(Event(kind="provider.start_failed", entity_id=attempt_id, payload={"reason": type(exc).__name__}))
-            raise ProviderStartFailure(
-                str(exc), confirmed=bool(getattr(exc, "confirmed_failure", False))
-            ) from exc
+            typed = exc if isinstance(exc, ProviderStartError) else None
+            confirmed = (
+                typed.disposition.safe_to_retry
+                if typed is not None
+                else bool(getattr(exc, "confirmed_failure", False))
+            )
+            cleanup_handle = typed.cleanup_handle if typed is not None else None
+            if confirmed:
+                self._fail_provider_attempt(attempt_id)
+            elif cleanup_handle is not None:
+                cleanup_handle = replace(
+                    cleanup_handle,
+                    metadata={
+                        **self._recovery_metadata(request, cleanup_handle),
+                        "start_failure_cleanup": True,
+                        "start_failure_phase": typed.phase.value,
+                        "start_failure_cleanup_phase": (
+                            typed.cleanup_phase.value if typed.cleanup_phase is not None else None
+                        ),
+                    },
+                )
+                with self._maintenance_lock:
+                    self._provider_handles[attempt_id] = (provider, cleanup_handle)
+                    self._provider_started_at[attempt_id] = time.monotonic()
+                    try:
+                        self._persist_provider_identity(cleanup_handle)
+                        self._mark_provider_cleanup_pending(
+                            cleanup_handle, target_state="failed",
+                        )
+                    except Exception as persist_exc:
+                        try:
+                            self.store.append_event_fenced(
+                                Event(
+                                    kind="provider.start_cleanup_identity_failed",
+                                    entity_id=attempt_id,
+                                    payload={"reason": type(persist_exc).__name__},
+                                ),
+                                fencing_token=self.fencing_token,
+                            )
+                        except Exception:
+                            pass
+            self.store.append_event(Event(
+                kind="provider.start_failed",
+                entity_id=attempt_id,
+                payload={
+                    "reason": type(exc).__name__,
+                    "confirmed": confirmed,
+                    "phase": typed.phase.value if typed is not None else "unknown",
+                    "disposition": typed.disposition.value if typed is not None else "unknown",
+                    "cleanup_owned": cleanup_handle is not None,
+                },
+            ))
+            raise ProviderStartFailure(str(exc), confirmed=confirmed) from exc
         try:
             handle = replace(handle, metadata=self._recovery_metadata(request, handle))
             self._persist_provider_identity(handle)
@@ -731,6 +835,8 @@ class Coordinator:
                         raise PermissionError("cleanup identity has no provable process identity")
                     self._reap_resumed_provider_process(identity)
                     self._update_provider_identity(identity.attempt_id, target_state)
+                    if identity.metadata.get("start_failure_cleanup") is True:
+                        self._fail_provider_attempt(identity.attempt_id)
                     self.store.append_event_fenced(
                         Event(
                             kind="provider.cleanup_completed",
@@ -838,9 +944,17 @@ class Coordinator:
                         )
                     except Exception:
                         pass
+            startup_cleanup_targets = [
+                attempt_id
+                for attempt_id, (_provider, handle) in tuple(self._provider_handles.items())
+                if handle.metadata.get("start_failure_cleanup") is True
+            ]
+            cleanup_pending_attempts.update(startup_cleanup_targets)
             expirable_attempt_ids: set[str] = set()
             for lease in self.store.query(Lease):
                 if lease.status is not LeaseStatus.ACTIVE or lease.expires_at > now:
+                    continue
+                if lease.attempt_id in cleanup_pending_attempts:
                     continue
                 entry = self._provider_handles.get(lease.attempt_id)
                 if entry is None:
@@ -932,15 +1046,22 @@ class Coordinator:
                         )
                     except Exception:
                         pass
-            if reconcile_targets:
+            if reconcile_targets or startup_cleanup_targets:
                 with ThreadPoolExecutor(
-                    max_workers=min(len(reconcile_targets), self.scheduler.max_concurrency),
+                    max_workers=min(
+                        len(reconcile_targets) + len(startup_cleanup_targets),
+                        self.scheduler.max_concurrency,
+                    ),
                     thread_name_prefix="provider-reconcile",
                 ) as executor:
                     futures = {
-                        executor.submit(self.reconcile_provider_attempt, handle, provider): attempt_id
+                        executor.submit(self.reconcile_provider_attempt, handle, provider): ("reconcile", attempt_id)
                         for attempt_id, provider, handle in reconcile_targets
                     }
+                    futures.update({
+                        executor.submit(self._retry_provider_start_cleanup_unlocked, attempt_id): ("start_cleanup", attempt_id)
+                        for attempt_id in startup_cleanup_targets
+                    })
                     pending = set(futures)
                     while pending:
                         done, pending = wait(
@@ -949,10 +1070,23 @@ class Coordinator:
                             return_when=FIRST_COMPLETED,
                         )
                         for future in done:
-                            attempt_id = futures[future]
+                            kind, attempt_id = futures[future]
                             try:
-                                reconciled = future.result()
-                                outcomes.append({"attempt_id": attempt_id, "status": reconciled.status.value})
+                                result = future.result()
+                                if kind == "start_cleanup":
+                                    outcomes.append({
+                                        "attempt_id": attempt_id,
+                                        "status": "failed" if result else "cleanup_pending",
+                                        "reason": (
+                                            "start_cleanup_completed" if result
+                                            else "start_cleanup_incomplete"
+                                        ),
+                                    })
+                                else:
+                                    outcomes.append({
+                                        "attempt_id": attempt_id,
+                                        "status": result.status.value,
+                                    })
                             except Exception as exc:
                                 outcomes.append({"attempt_id": attempt_id, "status": "blocked", "reason": type(exc).__name__})
                                 try:
@@ -1252,6 +1386,10 @@ class Coordinator:
         """Stop provider transports before the stores are closed."""
         with self._maintenance_lock:
             for attempt_id, (provider, handle) in tuple(self._provider_handles.items()):
+                if handle.metadata.get("start_failure_cleanup") is True:
+                    if self._stop_provider_handle(provider, handle, state="failed"):
+                        self._fail_provider_attempt(attempt_id)
+                    continue
                 self._stop_provider_handle(provider, handle, state="stopped")
 
     def _live_lease(self, work_item_id: str, attempt_id: str) -> Lease:

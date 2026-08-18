@@ -229,6 +229,108 @@ class CoordinatorTests(unittest.TestCase):
             self.assertGreater(renewed.expires_at, lease_by_item[item.work_item_id].expires_at)
             self.assertGreater(renewed.expires_at, self.coordinator.scheduler.clock())
 
+    def test_slow_start_cleanup_does_not_starve_other_provider_reconcile(self) -> None:
+        contract = self._contract()
+        second_contract = replace(
+            contract, contract_id="contract_cleanup_peer",
+            allowed_write_scopes=("tests",),
+        )
+        run = Run(
+            workspace_id="workspace_1", title="cleanup concurrency",
+            run_id="run_cleanup_concurrency",
+        )
+        first = WorkItem(
+            work_item_id="work_cleanup_slow", title="cleanup",
+            task_contract_id=contract.contract_id, run_id=run.run_id,
+        )
+        second = WorkItem(
+            work_item_id="work_cleanup_peer", title="peer",
+            task_contract_id=second_contract.contract_id, run_id=run.run_id,
+        )
+        self.coordinator.create_run(run, (contract, second_contract), (first, second))
+        self.coordinator.start_run(run.run_id)
+        bundles = {first.work_item_id: self._bundle(), second.work_item_id: self._bundle()}
+        leases = self.coordinator.claim(run.run_id, bundles, holder="worker")
+        lease_by_item = {lease.work_item_id: lease for lease in leases}
+        providers = []
+        for item in (first, second):
+            attempt = self.store.get(Attempt, lease_by_item[item.work_item_id].attempt_id)
+            bundle = bundles[item.work_item_id]
+            request = WorkerRequest(
+                attempt_id=attempt.attempt_id, work_item_id=item.work_item_id,
+                base_sha="base", context_bundle=bundle,
+                instruction_manifest=bundle.instruction_manifest,
+                output_schema={"type": "object"},
+                sandbox=WorkerSandbox(
+                    checkout_root=f"/tmp/{item.work_item_id}",
+                    read_roots=(f"/tmp/{item.work_item_id}",),
+                    writable_roots=(f"/tmp/{item.work_item_id}",),
+                ),
+                fencing_token=self.token,
+            )
+            provider = FakeWorkerProvider(scenarios={
+                attempt.attempt_id: FakeWorkerScenario(
+                    status=ProviderResultStatus.RUNNING,
+                ),
+            })
+            self.coordinator.start_attempt_with_provider(attempt.attempt_id, request, provider)
+            providers.append(provider)
+
+        first_attempt_id = lease_by_item[first.work_item_id].attempt_id
+        first_provider, first_handle = self.coordinator._provider_handles[first_attempt_id]
+        cleanup_handle = replace(
+            first_handle,
+            metadata={
+                **dict(first_handle.metadata),
+                "start_failure_cleanup": True,
+                "start_failure_phase": "initialize",
+            },
+        )
+        self.coordinator._provider_handles[first_attempt_id] = (
+            first_provider, cleanup_handle,
+        )
+        self.coordinator._mark_provider_cleanup_pending(
+            cleanup_handle, target_state="failed",
+        )
+        cleanup_started = threading.Event()
+        release_cleanup = threading.Event()
+        peer_reconciled = threading.Event()
+        original_stop = providers[0].stop
+        original_reconcile = providers[1].reconcile
+
+        def slow_stop(handle):
+            cleanup_started.set()
+            release_cleanup.wait(timeout=2)
+            return original_stop(handle)
+
+        def observe_peer(handle):
+            result = original_reconcile(handle)
+            peer_reconciled.set()
+            return result
+
+        providers[0].stop = slow_stop  # type: ignore[method-assign]
+        providers[1].reconcile = observe_peer  # type: ignore[method-assign]
+        failures = []
+
+        def maintain() -> None:
+            try:
+                self.coordinator.maintenance_tick()
+            except BaseException as exc:
+                failures.append(exc)
+
+        maintenance = threading.Thread(target=maintain)
+        maintenance.start()
+        self.assertTrue(cleanup_started.wait(timeout=1))
+        try:
+            self.assertTrue(peer_reconciled.wait(timeout=0.5))
+        finally:
+            release_cleanup.set()
+            maintenance.join(timeout=3)
+        self.assertFalse(maintenance.is_alive())
+        self.assertEqual(failures, [])
+        self.assertIsNone(self.store.active_lease(first.work_item_id))
+        self.assertIsNotNone(self.store.active_lease(second.work_item_id))
+
     def test_provider_reconcile_checks_durable_generation_before_provider_call(self) -> None:
         contract = self._contract()
         run = Run(workspace_id="workspace_1", title="stale", run_id="run_stale")

@@ -19,7 +19,11 @@ from agent_dev_platform.control_plane.sqlite_store import (
     SnapshotConflict,
     SQLiteControlPlaneStore,
 )
-from agent_dev_platform.control_plane.coordinator import Coordinator, ProviderStartFailure
+from agent_dev_platform.control_plane.coordinator import (
+    Coordinator,
+    ProviderStartFailure,
+    ProviderStartRecoveryStatus,
+)
 from agent_dev_platform.control_plane.scheduler import Scheduler
 from agent_dev_platform.control_plane.models import (
     Attempt, AttemptStatus, Artifact, Checkout, ContextBundle, ContextSource, Event,
@@ -185,13 +189,17 @@ class ControlService:
                     raise
                 except IdempotentCommandInProgress as pending:
                     return self._recover_worker_start_command(
-                        command_id, digest, pending.intent
+                        command_id, digest, pending.intent, payload
                     )
             return store.execute_idempotent_value(command_id, digest, lambda: self._execute_command_once(payload))  # type: ignore[attr-defined]
         return self._execute_command_once(payload)
 
     def _recover_worker_start_command(
-        self, command_id: str, payload_digest: str, intent: Mapping[str, Any]
+        self,
+        command_id: str,
+        payload_digest: str,
+        intent: Mapping[str, Any],
+        payload: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Finalize a pending start only from an already-owned provider handle."""
 
@@ -208,13 +216,20 @@ class ControlService:
         item = store.get(WorkItem, work_item_id)
         if item.run_id != run_id:
             raise StateConflict("worker_start intent no longer matches its run")
+        cleanup_status = coordinator.reconcile_provider_start_cleanup(work_item_id)
+        if cleanup_status is ProviderStartRecoveryStatus.CLEANUP_PENDING:
+            raise StateConflict("worker_start command awaits provider cleanup")
+        if cleanup_status is ProviderStartRecoveryStatus.CLEANED:
+            return self._retry_staged_worker_start_after_cleanup(
+                command_id, payload_digest, work_item_id, payload,
+            )
         lease = store.active_lease(work_item_id)  # type: ignore[attr-defined]
         if lease is None:
             raise StateConflict("worker_start command awaits lease reconciliation")
         attempt = store.get(Attempt, lease.attempt_id)
+        handle = coordinator.active_provider_handle(attempt.attempt_id)
         if attempt.status is not AttemptStatus.RUNNING:
             raise StateConflict("worker_start command awaits attempt reconciliation")
-        handle = coordinator.active_provider_handle(attempt.attempt_id)
         if handle is None:
             raise StateConflict("worker_start command awaits provider reconciliation")
         identities = store.query(  # type: ignore[attr-defined]
@@ -276,6 +291,44 @@ class ControlService:
                 "metadata": self._plain_json(handle.metadata),
             },
         }
+
+    def _cleanup_failed_worker_checkout(
+        self, work_item_id: str, payload: Mapping[str, Any]
+    ) -> bool:
+        """Release every non-terminal checkout before retrying a failed start."""
+
+        store = self.control_plane_store
+        manager = self.checkout_manager
+        if store is None or manager is None:
+            return False
+        source_path = str(payload.get("source_path") or "")
+        if not source_path:
+            return False
+        checkouts = store.query(Checkout, filters={"work_item_id": work_item_id})  # type: ignore[attr-defined]
+        for checkout in reversed(checkouts):
+            if checkout.is_terminal:
+                continue
+            try:
+                current = manager.release(checkout)
+                manager.cleanup(current, source_path=source_path)
+            except Exception:
+                return False
+        return True
+
+    def _retry_staged_worker_start_after_cleanup(
+        self,
+        command_id: str,
+        payload_digest: str,
+        work_item_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        store = self.control_plane_store
+        if store is None:
+            raise StateConflict("worker_start command is pending daemon recovery")
+        if not self._cleanup_failed_worker_checkout(work_item_id, payload):
+            raise StateConflict("worker_start command awaits checkout cleanup")
+        store.fail_staged_idempotent_value(command_id, payload_digest)  # type: ignore[attr-defined]
+        return self.execute_command(dict(payload))
 
     @staticmethod
     def _required(payload: dict[str, Any], key: str) -> Any:
@@ -814,20 +867,25 @@ class ControlService:
                 checkout,
                 handle,
             )
-        except Exception:
-            try:
-                self.coordinator.scheduler.expire_leases(fencing_token=self.fencing_token or 0, attempt_ids={lease.attempt_id}, force=True)
-            except Exception:
-                pass
-            if checkout is not None and self.checkout_manager is not None:
+        except Exception as exc:
+            cleanup_confirmed = not isinstance(exc, ProviderStartFailure) or exc.confirmed
+            if cleanup_confirmed:
                 try:
-                    released = self.checkout_manager.release(checkout)
-                    self.checkout_manager.cleanup(released, source_path=source_path)
+                    self.coordinator.scheduler.expire_leases(
+                        fencing_token=self.fencing_token or 0,
+                        attempt_ids={lease.attempt_id}, force=True,
+                    )
                 except Exception:
-                    # The failed Checkout snapshot remains auditable; cleanup
-                    # is retried by the normal maintenance/explicit cleanup
-                    # path rather than masking the provider error.
                     pass
+                if checkout is not None and self.checkout_manager is not None:
+                    try:
+                        released = self.checkout_manager.release(checkout)
+                        self.checkout_manager.cleanup(released, source_path=source_path)
+                    except Exception:
+                        # The failed Checkout snapshot remains auditable; cleanup
+                        # is retried by the normal maintenance/explicit cleanup
+                        # path rather than masking the provider error.
+                        pass
             raise
 
     def close(self) -> None:

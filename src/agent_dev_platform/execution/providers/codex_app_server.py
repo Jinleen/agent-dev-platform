@@ -16,7 +16,18 @@ from typing import Any, Callable, Mapping
 
 from agent_dev_platform.control_plane.models import Artifact, Decision, Handoff, HandoffStatus
 from agent_dev_platform.workspace.artifacts import ArtifactStore
-from .base import ProviderCapabilities, ProviderEvent, ProviderEventType, ProviderHandle, ProviderResult, ProviderResultStatus, WorkerRequest
+from .base import (
+    ProviderCapabilities,
+    ProviderEvent,
+    ProviderEventType,
+    ProviderHandle,
+    ProviderResult,
+    ProviderResultStatus,
+    ProviderStartDisposition,
+    ProviderStartError,
+    ProviderStartPhase,
+    WorkerRequest,
+)
 
 
 class JsonRpcProtocolError(RuntimeError):
@@ -40,6 +51,21 @@ class CodexTransport:
 
     def notify(self, method: str, params: Mapping[str, Any]) -> None:
         return None
+
+
+class TransportSetupError(RuntimeError):
+    """Transport construction failed after cleanup was attempted."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        transport: CodexTransport,
+        cleanup_confirmed: bool,
+    ) -> None:
+        super().__init__(message)
+        self.transport = transport
+        self.cleanup_confirmed = cleanup_confirmed
 
 
 class SubprocessCodexTransport(CodexTransport):
@@ -98,10 +124,26 @@ class SubprocessCodexTransport(CodexTransport):
         self.pid = self.process.pid
         self.pid_start_time = self._read_pid_start_time(self.pid)
         self._next_id = 1
-        self._selector = selectors.DefaultSelector()
-        assert self.process.stdout is not None
-        self._selector.register(self.process.stdout, selectors.EVENT_READ)
         self._closed = False
+        self._selector: selectors.BaseSelector | None = None
+        try:
+            self._selector = selectors.DefaultSelector()
+            assert self.process.stdout is not None
+            self._selector.register(self.process.stdout, selectors.EVENT_READ)
+        except Exception as setup_exc:
+            # Report cleanup outcome explicitly: provider startup may only
+            # retry after a spawned child is proven gone.
+            try:
+                self.close()
+            except Exception as cleanup_exc:
+                raise TransportSetupError(
+                    f"{setup_exc}; transport cleanup failed: {cleanup_exc}",
+                    transport=self,
+                    cleanup_confirmed=False,
+                ) from setup_exc
+            raise TransportSetupError(
+                str(setup_exc), transport=self, cleanup_confirmed=True,
+            ) from setup_exc
         self._pending_notifications: list[Mapping[str, Any]] = []
         self._pending_notification_bytes = 0
         # Keep bytes until a complete line is available. Decoding each read
@@ -259,8 +301,8 @@ class SubprocessCodexTransport(CodexTransport):
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
-        self._selector.close()
+        if self._selector is not None:
+            self._selector.close()
         if self.process.poll() is None:
             try:
                 os.killpg(self.process.pid, signal.SIGTERM)
@@ -278,6 +320,7 @@ class SubprocessCodexTransport(CodexTransport):
             self.process.stdin.close()
         if self.process.stdout is not None:
             self.process.stdout.close()
+        self._closed = True
 
 
 @dataclass
@@ -313,6 +356,7 @@ class CodexAppServerProvider:
         self._capability_probe = capabilities
         self.artifact_store = artifact_store
         self._runs: dict[str, _CodexRun] = {}
+        self._cleanup_runs: dict[str, _CodexRun] = {}
         self._capabilities_cache: ProviderCapabilities | None = None
 
     def capabilities(self) -> ProviderCapabilities:
@@ -351,17 +395,94 @@ class CodexAppServerProvider:
         return self._capabilities_cache
 
     def start(self, request: WorkerRequest) -> ProviderHandle:
-        request.validate()
-        if request.attempt_id in self._runs:
-            raise ValueError("Codex attempt is already started")
-        capabilities = self.capabilities()
-        required = {"initialize", "thread/start", "turn/start", "turn/interrupt"}
-        if not required.issubset(capabilities.methods) or "turn/completed" not in capabilities.methods or not capabilities.supports_output_schema:
-            raise JsonRpcProtocolError("Codex App Server capability matrix is blocked")
-        transport = self.transport_factory(request)
+        try:
+            request.validate()
+        except Exception as exc:
+            raise ProviderStartError(
+                str(exc),
+                phase=ProviderStartPhase.REQUEST_VALIDATION,
+                disposition=ProviderStartDisposition.NO_WORKER_SIDE_EFFECT,
+            ) from exc
+        existing = self._runs.get(request.attempt_id) or self._cleanup_runs.get(request.attempt_id)
+        if existing is not None:
+            pending_cleanup = request.attempt_id in self._cleanup_runs
+            raise ProviderStartError(
+                "Codex attempt cleanup is pending" if pending_cleanup else "Codex attempt is already started",
+                phase=ProviderStartPhase.OWNERSHIP,
+                disposition=ProviderStartDisposition.EXTERNAL_STATE_UNKNOWN,
+                cleanup_handle=ProviderHandle(
+                    request.attempt_id,
+                    "codex-app-server",
+                    request.attempt_id,
+                    request.fencing_token,
+                    {
+                        "pid": getattr(existing.transport, "pid", None),
+                        "pid_start_time": getattr(existing.transport, "pid_start_time", None),
+                        "thread_id": existing.thread_id or None,
+                        "turn_id": existing.turn_id or None,
+                        "base_sha": request.base_sha,
+                    },
+                ),
+            )
+        try:
+            capabilities = self.capabilities()
+            required = {"initialize", "thread/start", "turn/start", "turn/interrupt"}
+            if not required.issubset(capabilities.methods) or "turn/completed" not in capabilities.methods or not capabilities.supports_output_schema:
+                raise JsonRpcProtocolError("Codex App Server capability matrix is blocked")
+        except Exception as exc:
+            raise ProviderStartError(
+                str(exc),
+                phase=ProviderStartPhase.CAPABILITY,
+                disposition=ProviderStartDisposition.NO_WORKER_SIDE_EFFECT,
+            ) from exc
+        try:
+            transport = self.transport_factory(request)
+        except TransportSetupError as exc:
+            if exc.cleanup_confirmed:
+                raise ProviderStartError(
+                    str(exc), phase=ProviderStartPhase.TRANSPORT,
+                    disposition=ProviderStartDisposition.CLEANED_UP,
+                ) from exc
+            transport = exc.transport
+            run = _CodexRun(
+                request, transport, "", "",
+                [ProviderEvent(request.attempt_id, ProviderEventType.STARTED)],
+            )
+            self._cleanup_runs[request.attempt_id] = run
+            raise ProviderStartError(
+                str(exc), phase=ProviderStartPhase.TRANSPORT,
+                disposition=ProviderStartDisposition.EXTERNAL_STATE_UNKNOWN,
+                cleanup_handle=ProviderHandle(
+                    request.attempt_id, "codex-app-server", request.attempt_id,
+                    request.fencing_token,
+                    {
+                        "pid": getattr(transport, "pid", None),
+                        "pid_start_time": getattr(transport, "pid_start_time", None),
+                        "thread_id": None, "turn_id": None,
+                        "base_sha": request.base_sha,
+                    },
+                ),
+                cleanup_phase=ProviderStartPhase.TRANSPORT_CLOSE,
+            ) from exc
+        except Exception as exc:
+            raise ProviderStartError(
+                str(exc),
+                phase=ProviderStartPhase.TRANSPORT,
+                disposition=ProviderStartDisposition.NO_WORKER_SIDE_EFFECT,
+            ) from exc
+        run = _CodexRun(
+            request,
+            transport,
+            "",
+            "",
+            [ProviderEvent(request.attempt_id, ProviderEventType.STARTED)],
+        )
+        self._runs[request.attempt_id] = run
+        phase = ProviderStartPhase.INITIALIZE
         try:
             transport.request("initialize", {"clientInfo": {"name": "agent-dev-platform", "version": "0.1.0"}})
             transport.notify("initialized", {})
+            phase = ProviderStartPhase.THREAD_START
             thread = transport.request(
                 "thread/start",
                 {
@@ -374,7 +495,9 @@ class CodexAppServerProvider:
             thread_id = self._thread_id(thread)
             if not thread_id:
                 raise JsonRpcProtocolError("thread/start did not return threadId")
+            run.thread_id = thread_id
             self._validate_instruction_sources(request, thread)
+            phase = ProviderStartPhase.TURN_START
             turn = transport.request(
                 "turn/start",
                 {
@@ -396,11 +519,37 @@ class CodexAppServerProvider:
             turn_id = self._turn_id(turn)
             if not turn_id:
                 raise JsonRpcProtocolError("turn/start did not return turnId")
-        except Exception:
-            transport.close()
-            raise
-        run = _CodexRun(request, transport, thread_id, turn_id, [ProviderEvent(request.attempt_id, ProviderEventType.STARTED)])
-        self._runs[request.attempt_id] = run
+            run.turn_id = turn_id
+        except Exception as exc:
+            cleanup_handle = ProviderHandle(
+                request.attempt_id,
+                "codex-app-server",
+                request.attempt_id,
+                request.fencing_token,
+                {
+                    "pid": getattr(transport, "pid", None),
+                    "pid_start_time": getattr(transport, "pid_start_time", None),
+                    "thread_id": run.thread_id or None,
+                    "turn_id": run.turn_id or None,
+                    "base_sha": request.base_sha,
+                },
+            )
+            try:
+                transport.close()
+            except Exception as close_exc:
+                self._cleanup_runs[request.attempt_id] = self._runs.pop(request.attempt_id)
+                raise ProviderStartError(
+                    f"{exc}; transport cleanup failed: {close_exc}",
+                    phase=phase,
+                    disposition=ProviderStartDisposition.EXTERNAL_STATE_UNKNOWN,
+                    cleanup_handle=cleanup_handle,
+                    cleanup_phase=ProviderStartPhase.TRANSPORT_CLOSE,
+                ) from exc
+            self._runs.pop(request.attempt_id, None)
+            raise ProviderStartError(
+                str(exc), phase=phase,
+                disposition=ProviderStartDisposition.CLEANED_UP,
+            ) from exc
         return ProviderHandle(request.attempt_id, "codex-app-server", request.attempt_id, request.fencing_token, {"pid": getattr(transport, "pid", None), "pid_start_time": getattr(transport, "pid_start_time", None), "thread_id": thread_id, "turn_id": turn_id, "base_sha": request.base_sha})
 
     def events(self, handle: ProviderHandle) -> tuple[ProviderEvent, ...]:
@@ -567,14 +716,20 @@ class CodexAppServerProvider:
         run.events.append(ProviderEvent(run.request.attempt_id, ProviderEventType.INTERRUPTED))
 
     def stop(self, handle: ProviderHandle) -> None:
-        run = self._get(handle)
+        run = self._runs.get(handle.opaque_id) or self._cleanup_runs.get(handle.opaque_id)
+        if run is None or run.request.attempt_id != handle.attempt_id or run.request.fencing_token != handle.fencing_token:
+            raise PermissionError("unknown or stale Codex worker handle")
         try:
             run.transport.close()
+        except Exception:
+            self._cleanup_runs[handle.opaque_id] = run
+            raise
         finally:
-            # The provider must forget the run even when process cleanup
-            # reports an error; otherwise a later recovery can hit a stale
-            # "already started" entry and lose the durable cleanup signal.
+            # Failed close attempts move to the cleanup registry.  They no
+            # longer look like running turns, but the transport remains owned
+            # and retryable by the coordinator.
             self._runs.pop(handle.opaque_id, None)
+        self._cleanup_runs.pop(handle.opaque_id, None)
 
     def _get(self, handle: ProviderHandle) -> _CodexRun:
         run = self._runs.get(handle.opaque_id)
@@ -704,4 +859,7 @@ class CodexAppServerProvider:
                 raise JsonRpcProtocolError(f"output schema has unknown fields: {','.join(sorted(map(str, unknown)))}")
 
 
-__all__ = ["CodexAppServerProvider", "CodexTransport", "JsonRpcProtocolError", "StaticCodexTransport", "SubprocessCodexTransport"]
+__all__ = [
+    "CodexAppServerProvider", "CodexTransport", "JsonRpcProtocolError",
+    "StaticCodexTransport", "SubprocessCodexTransport", "TransportSetupError",
+]

@@ -7,11 +7,15 @@ from agent_dev_platform.control_service import CommandError, ControlService
 from agent_dev_platform.control_plane.migrations import CURRENT_SCHEMA_VERSION
 from agent_dev_platform.control_plane.models import Project as ControlPlaneProject
 from agent_dev_platform.control_plane.models import (
-    Artifact, Checkout, IntegrationResult, IntegrationStatus, Repository, Run,
+    Artifact, Attempt, Checkout, IntegrationResult, IntegrationStatus, Repository, Run,
     RunStatus, TaskContract, WorkItem, WorkItemStatus, Workspace,
 )
 from agent_dev_platform.control_plane.models import ContextBundle, ContextSource, InstructionManifest, TrustLevel
 from agent_dev_platform.execution.providers.fake import FakeWorkerProvider
+from agent_dev_platform.execution.providers.codex_app_server import (
+    CodexAppServerProvider,
+    StaticCodexTransport,
+)
 from agent_dev_platform.models import Project
 from agent_dev_platform.workspace.context import ContextCompiler, ProjectCapsule
 
@@ -364,6 +368,148 @@ class ControlServiceTests(unittest.TestCase):
                 service.execute_command(payload)
             with self.assertRaisesRegex(Exception, "provider rejected start"):
                 service.execute_command(payload)
+
+    def test_codex_start_failures_retry_same_command_id_at_every_start_phase(self) -> None:
+        cases = (
+            ("capability", None, False, "direct"),
+            ("initialize", "initialize", False, "direct"),
+            ("thread-start", "thread/start", False, "direct"),
+            ("turn-start", "turn/start", False, "direct"),
+            ("transport-close", "initialize", True, "direct"),
+            ("transport-close-maintenance", "initialize", True, "maintenance"),
+            ("transport-close-shutdown", "initialize", True, "shutdown"),
+        )
+        for label, failed_method, fail_first_close, recovery_mode in cases:
+            with self.subTest(phase=label), tempfile.TemporaryDirectory() as tmp:
+                service = ControlService.sqlite(Path(tmp) / "state.sqlite", "scripts/remote")
+                self.addCleanup(service.close)
+                service.activate_daemon("daemon", f"epoch-{label}")
+                store = service.control_plane_store
+                store.save(Workspace(name="ws", workspace_id=f"ws-{label}"))
+                store.save(Repository(
+                    name="repo", locator="git@example.com:team/repo.git",
+                    repository_id=f"repo-{label}", base_sha="base",
+                    fingerprint=f"fingerprint-{label}",
+                ))
+                store.save(ControlPlaneProject(
+                    repository_id=f"repo-{label}", name="project", relative_root=".",
+                    project_id=f"project-{label}",
+                ))
+                created = service.execute_command({
+                    "action": "run_create", "command_id": f"create-{label}",
+                    "workspace_id": f"ws-{label}", "title": "provider phase failure",
+                    "contracts": [{
+                        "repository_id": f"repo-{label}", "project_id": f"project-{label}",
+                        "contract_id": f"contract-{label}", "base_revision": "base",
+                        "dependencies": [], "allowed_write_scopes": ["src"],
+                        "acceptance_criteria": ["pass"], "output_contract": {"format": "patch"},
+                    }],
+                    "items": [{
+                        "title": "work", "task_contract_id": f"contract-{label}",
+                        "work_item_id": f"work-{label}",
+                    }],
+                })
+                service.execute_command({
+                    "action": "run_start", "command_id": f"run-start-{label}",
+                    "run_id": created["run_id"], "revision": created["revision"],
+                })
+                context = ContextCompiler(store).compile(
+                    project_id=f"project-{label}", global_policies=({},), workspace_contract={},
+                    repository_constraints={"allowed_write_scopes": ("src",)},
+                    capsule=ProjectCapsule(
+                        project_id=f"project-{label}", repository_id=f"repo-{label}",
+                        relative_root=".", repository_path=".", source_documents=(),
+                    ),
+                    task_contract=store.get(TaskContract, f"contract-{label}"),
+                )
+                cleaned_checkouts = []
+
+                class CheckoutStub:
+                    def create(self, repository, **kwargs):
+                        return store.save(Checkout(
+                            repository_id=repository.repository_id,
+                            absolute_path=str(Path(tmp) / f"checkout-{label}"),
+                            base_sha="base", project_id=kwargs["project_id"],
+                            work_item_id=kwargs["work_item_id"],
+                        ))
+
+                    def release(self, checkout):
+                        return checkout
+
+                    def cleanup(self, checkout, **_kwargs):
+                        cleaned_checkouts.append(checkout.checkout_id)
+                        return checkout
+
+                successful = {
+                    "initialize": {},
+                    "thread/start": {
+                        "threadId": "thread-1",
+                        "instructionSources": [{"path": entry} for entry in context.instruction_manifest.entries],
+                    },
+                    "turn/start": {"turnId": "turn-1"},
+                }
+
+                class CloseOnceTransport(StaticCodexTransport):
+                    def __init__(self, responses):
+                        super().__init__(responses)
+                        self.close_calls = 0
+
+                    def close(self):
+                        self.close_calls += 1
+                        if self.close_calls == 1:
+                            raise RuntimeError("transport close failed")
+
+                transports = []
+                if failed_method is not None:
+                    failed_responses = {**successful, failed_method: {"error": f"{label} failed"}}
+                    transports.append(
+                        CloseOnceTransport(failed_responses)
+                        if fail_first_close else StaticCodexTransport(failed_responses)
+                    )
+                transports.append(StaticCodexTransport(successful))
+                transport_iter = iter(transports)
+                capability_calls = 0
+
+                def capabilities():
+                    nonlocal capability_calls
+                    capability_calls += 1
+                    if label == "capability" and capability_calls == 1:
+                        raise RuntimeError("capability failed")
+                    return True
+
+                provider = CodexAppServerProvider(
+                    transport_factory=lambda _request: next(transport_iter),
+                    capabilities=capabilities,
+                )
+                service.checkout_manager = CheckoutStub()
+                service.provider_resolver = lambda _name: provider
+                payload = {
+                    "action": "worker_start", "command_id": f"same-start-{label}",
+                    "run_id": created["run_id"], "work_item_id": f"work-{label}",
+                    "source_path": tmp, "context_bundle_id": context.bundle_id,
+                    "context_bundle_revision": context.revision,
+                }
+
+                with self.assertRaisesRegex(Exception, "failed"):
+                    service.execute_command(payload)
+                if recovery_mode == "maintenance":
+                    outcomes = service.coordinator.maintenance_tick()
+                    self.assertTrue(any(
+                        outcome["reason"] == "start_cleanup_completed"
+                        for outcome in outcomes
+                    ))
+                elif recovery_mode == "shutdown":
+                    service.coordinator.close()
+                result = service.execute_command(payload)
+                self.assertEqual(result["attempt"]["status"], "running")
+                self.assertEqual(result["provider"]["provider_name"], "codex-app-server")
+                attempts = store.query(
+                    Attempt,
+                    filters={"work_item_id": f"work-{label}"},
+                )
+                self.assertEqual(len(attempts), 2)
+                self.assertEqual(sum(attempt.status.value == "running" for attempt in attempts), 1)
+                self.assertEqual(len(cleaned_checkouts), 1)
 
     def test_dag_and_blockers_queries_handle_work_items(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

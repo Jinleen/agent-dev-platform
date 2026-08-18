@@ -90,11 +90,12 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-008：内置 Provider 启动失败会永久占用幂等键
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/control_plane/coordinator.py:425`
 - **影响：** staged idempotency 依赖 `confirmed_failure`，但内置 Codex Provider 的预检和启动异常不提供该语义；同一 command ID 无法安全重试。
 - **修复方向：** 定义显式启动阶段和类型化失败结果，区分已确认无副作用、已确认清理完成和外部状态不确定。
 - **回归要求：** 覆盖 capability、initialize、thread/start、turn/start 和 transport close 各阶段的同 command ID 重试。
+- **收敛证据：** Provider 契约新增 `ProviderStartPhase`、`ProviderStartDisposition` 和 `ProviderStartError`。capability/transport factory 失败归类为无 Worker 副作用，initialize、thread/start、turn/start 在 transport 成功关闭后归类为已清理；close 失败则保留独立 cleanup handle、durable `cleanup_pending` identity、Attempt 和 Lease。前台相同 command ID 或后台 maintenance 只有在原 transport 与 Checkout 均完成清理后才释放 Pending intent 并创建新 Attempt。`test_codex_start_failures_retry_same_command_id_at_every_start_phase` 覆盖全部阶段、直接重试和 maintenance 交接；Provider 回归还覆盖构造中途失败的子进程回收与 close 失败后的重复清理。
 
 #### CR-U8-009：Integrator 使用首条匹配记录解析依赖基线
 
@@ -129,6 +130,14 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 - **影响：** 在允许其他 OS 用户读取进程参数的主机上，curl argv 可能暴露 token。
 - **修复方向：** 优先使用已认证 CLI；必须使用 curl 时从 stdin 或权限受限的 header 文件读取。
 - **接受延期条件：** 仅限确认无其他本地 OS 用户且 `/proc` 已限制的开发环境，不适用于发布文档。
+
+#### CR-U8-013：Checkout 的 WorkItem 查询缺少 SQLite 投影与索引
+
+- **状态：** open
+- **位置：** `src/agent_dev_platform/control_plane/_sqlite_codec.py:75`
+- **影响：** `Checkout.work_item_id` 尚未投影到 normalized column；启动失败恢复按 WorkItem 清理 Checkout 时会全表读取并反序列化，长期运行后放大重试延迟。
+- **修复方向：** 在下一版 schema migration 为 `checkouts` 增加 `work_item_id` 列与索引，回填现有 payload，并加入 `FILTER_COLUMNS_BY_TYPE` 和 projection writes。
+- **接受延期条件：** 仅允许当前小规模本地 dogfood；正式端到端部署演练前必须修复，并验证旧数据库升级、查询计划与回滚恢复。
 
 ### 未升级为正式 finding 的验证项
 

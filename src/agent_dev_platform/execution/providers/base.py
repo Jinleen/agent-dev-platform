@@ -38,6 +38,50 @@ class ProviderResultStatus(StrEnum):
     BLOCKED = "blocked"
 
 
+class ProviderStartPhase(StrEnum):
+    """Externally observable phase in which provider startup stopped."""
+
+    REQUEST_VALIDATION = "request_validation"
+    OWNERSHIP = "ownership"
+    CAPABILITY = "capability"
+    TRANSPORT = "transport"
+    INITIALIZE = "initialize"
+    THREAD_START = "thread/start"
+    TURN_START = "turn/start"
+    TRANSPORT_CLOSE = "transport_close"
+
+
+class ProviderStartDisposition(StrEnum):
+    """Whether retrying a failed start can duplicate external work."""
+
+    NO_WORKER_SIDE_EFFECT = "no_worker_side_effect"
+    CLEANED_UP = "cleaned_up"
+    EXTERNAL_STATE_UNKNOWN = "external_state_unknown"
+
+    @property
+    def safe_to_retry(self) -> bool:
+        return self is not ProviderStartDisposition.EXTERNAL_STATE_UNKNOWN
+
+
+class ProviderStartError(RuntimeError):
+    """Typed startup failure carrying retry and cleanup ownership semantics."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        phase: ProviderStartPhase,
+        disposition: ProviderStartDisposition,
+        cleanup_handle: ProviderHandle | None = None,
+        cleanup_phase: ProviderStartPhase | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.phase = phase
+        self.disposition = disposition
+        self.cleanup_handle = cleanup_handle
+        self.cleanup_phase = cleanup_phase
+
+
 @dataclass(frozen=True)
 class ProviderCapabilities:
     provider_name: str
@@ -177,5 +221,7 @@ class WorkerProvider(Protocol):
 
 __all__ = [
     "ProviderCapabilities", "ProviderEvent", "ProviderEventType", "ProviderHandle",
-    "ProviderResult", "ProviderResultStatus", "WorkerProvider", "WorkerRequest", "WorkerSandbox",
+    "ProviderResult", "ProviderResultStatus", "ProviderStartDisposition",
+    "ProviderStartError", "ProviderStartPhase", "WorkerProvider", "WorkerRequest",
+    "WorkerSandbox",
 ]
