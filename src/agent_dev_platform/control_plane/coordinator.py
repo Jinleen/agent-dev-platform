@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 from contextlib import ExitStack
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 import signal
 import threading
@@ -809,6 +810,34 @@ class Coordinator:
             now = now or self.scheduler.clock()
             outcomes: list[dict[str, str]] = []
             cleanup_pending_attempts: set[str] = set()
+            renewal_blocked_attempts: set[str] = set()
+            renew_before = max(1.0, float(self.scheduler.lease_seconds) / 3.0)
+            for attempt_id in tuple(self._provider_handles):
+                try:
+                    attempt = self.store.get(Attempt, attempt_id)
+                    lease = self.store.active_lease(attempt.work_item_id)
+                    if lease is None or lease.attempt_id != attempt_id or lease.expires_at <= now:
+                        continue
+                    if (lease.expires_at - now).total_seconds() <= renew_before:
+                        self.scheduler.renew_lease(
+                            lease.lease_id,
+                            fencing_token=self.fencing_token,
+                            now=now,
+                        )
+                except Exception as exc:
+                    renewal_blocked_attempts.add(attempt_id)
+                    outcomes.append({"attempt_id": attempt_id, "status": "blocked", "reason": type(exc).__name__})
+                    try:
+                        self.store.append_event_fenced(
+                            Event(
+                                kind="provider.lease_renewal_failed",
+                                entity_id=attempt_id,
+                                payload={"reason": type(exc).__name__},
+                            ),
+                            fencing_token=self.fencing_token,
+                        )
+                    except Exception:
+                        pass
             expirable_attempt_ids: set[str] = set()
             for lease in self.store.query(Lease):
                 if lease.status is not LeaseStatus.ACTIVE or lease.expires_at > now:
@@ -834,9 +863,9 @@ class Coordinator:
             )
             for lease in expired:
                 outcomes.append({"attempt_id": lease.attempt_id, "status": "timed_out"})
-            renew_before = max(1.0, float(self.scheduler.lease_seconds) / 3.0)
+            reconcile_targets: list[tuple[str, WorkerProvider, ProviderHandle]] = []
             for attempt_id, (provider, handle) in tuple(self._provider_handles.items()):
-                if attempt_id in cleanup_pending_attempts:
+                if attempt_id in cleanup_pending_attempts or attempt_id in renewal_blocked_attempts:
                     continue
                 try:
                     started_at = self._provider_started_at.get(attempt_id)
@@ -889,14 +918,7 @@ class Coordinator:
                         self._stop_provider_handle(provider, handle, state="superseded")
                         outcomes.append({"attempt_id": attempt_id, "status": "superseded", "reason": "lease_missing"})
                         continue
-                    if (lease.expires_at - now).total_seconds() <= renew_before:
-                        lease = self.scheduler.renew_lease(
-                            lease.lease_id,
-                            fencing_token=self.fencing_token,
-                            now=now,
-                        )
-                    reconciled = self.reconcile_provider_attempt(handle, provider)
-                    outcomes.append({"attempt_id": attempt_id, "status": reconciled.status.value})
+                    reconcile_targets.append((attempt_id, provider, handle))
                 except Exception as exc:
                     outcomes.append({"attempt_id": attempt_id, "status": "blocked", "reason": type(exc).__name__})
                     try:
@@ -910,6 +932,68 @@ class Coordinator:
                         )
                     except Exception:
                         pass
+            if reconcile_targets:
+                with ThreadPoolExecutor(
+                    max_workers=min(len(reconcile_targets), self.scheduler.max_concurrency),
+                    thread_name_prefix="provider-reconcile",
+                ) as executor:
+                    futures = {
+                        executor.submit(self.reconcile_provider_attempt, handle, provider): attempt_id
+                        for attempt_id, provider, handle in reconcile_targets
+                    }
+                    pending = set(futures)
+                    while pending:
+                        done, pending = wait(
+                            pending,
+                            timeout=max(0.05, min(1.0, renew_before / 2.0)),
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for future in done:
+                            attempt_id = futures[future]
+                            try:
+                                reconciled = future.result()
+                                outcomes.append({"attempt_id": attempt_id, "status": reconciled.status.value})
+                            except Exception as exc:
+                                outcomes.append({"attempt_id": attempt_id, "status": "blocked", "reason": type(exc).__name__})
+                                try:
+                                    self.store.append_event_fenced(
+                                        Event(
+                                            kind="provider.maintenance_failed",
+                                            entity_id=attempt_id,
+                                            payload={"reason": type(exc).__name__},
+                                        ),
+                                        fencing_token=self.fencing_token,
+                                    )
+                                except Exception:
+                                    pass
+                        if pending:
+                            renewal_now = self.scheduler.clock()
+                            for active_attempt_id in tuple(self._provider_handles):
+                                try:
+                                    active_attempt = self.store.get(Attempt, active_attempt_id)
+                                    active_lease = self.store.active_lease(active_attempt.work_item_id)
+                                    if (
+                                        active_lease is not None
+                                        and active_lease.attempt_id == active_attempt_id
+                                        and (active_lease.expires_at - renewal_now).total_seconds() <= renew_before
+                                    ):
+                                        self.scheduler.renew_lease(
+                                            active_lease.lease_id,
+                                            fencing_token=self.fencing_token,
+                                            now=renewal_now,
+                                        )
+                                except Exception as exc:
+                                    try:
+                                        self.store.append_event_fenced(
+                                            Event(
+                                                kind="provider.lease_renewal_failed",
+                                                entity_id=active_attempt_id,
+                                                payload={"reason": type(exc).__name__, "during_reconcile": True},
+                                            ),
+                                            fencing_token=self.fencing_token,
+                                        )
+                                    except Exception:
+                                        pass
             return tuple(outcomes)
 
     @staticmethod

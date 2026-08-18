@@ -56,11 +56,12 @@ U8 本轮已清零确认的 P1：CAS revision 单调性、daemon 启动恢复、
 
 #### CR-U8-004：串行阻塞 Provider 轮询可能造成 Lease 饥饿
 
-- **状态：** open
+- **状态：** closed（2026-08-18）
 - **位置：** `src/agent_dev_platform/control_plane/coordinator.py:822`
 - **影响：** `maintenance_tick` 逐个同步调用 `provider.reconcile()`；一个 transport timeout 会推迟后续 Attempt 的续租。
 - **修复方向：** 先批量续租，再以有界或非阻塞方式轮询 Provider；单个 Provider 不得耗尽整个 maintenance budget。
 - **回归要求：** 至少两个长时间运行的 Provider 并发执行并跨越多个 transport timeout，Lease 仍持续有效。
+- **收敛证据：** maintenance 在任何 Provider I/O 前批量续租，随后用受 Scheduler concurrency 限制的线程池并发 reconcile；等待长调用期间周期性续租全部仍受管的 active Lease。`test_maintenance_renews_all_leases_and_reconciles_providers_concurrently` 阻塞一个 Provider 跨越多个 1 秒 Lease 周期，验证另一个 Provider 仍完成 reconcile 且两条 Lease 持续有效。
 
 #### CR-U8-005：Learning 未落盘仍可标记为已物化
 

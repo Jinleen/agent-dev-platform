@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 import signal
 from dataclasses import replace
@@ -149,6 +150,84 @@ class CoordinatorTests(unittest.TestCase):
         assert renewed is not None
         self.assertGreater(renewed.expires_at, before.expires_at)
         self.assertIn(handle.attempt_id, self.coordinator._provider_handles)
+
+    def test_maintenance_renews_all_leases_and_reconciles_providers_concurrently(self) -> None:
+        contract = self._contract()
+        second_contract = replace(contract, contract_id="contract_2", allowed_write_scopes=("tests",))
+        self.coordinator.scheduler.lease_seconds = 1
+        run = Run(workspace_id="workspace_1", title="batch renewal", run_id="run_batch_renewal")
+        first = WorkItem(work_item_id="work_batch_first", title="first", task_contract_id=contract.contract_id, run_id=run.run_id)
+        second = WorkItem(work_item_id="work_batch_second", title="second", task_contract_id=second_contract.contract_id, run_id=run.run_id)
+        self.coordinator.create_run(run, (contract, second_contract), (first, second))
+        self.coordinator.start_run(run.run_id)
+        bundles = {first.work_item_id: self._bundle(), second.work_item_id: self._bundle()}
+        leases = self.coordinator.claim(run.run_id, bundles, holder="worker")
+        lease_by_item = {lease.work_item_id: lease for lease in leases}
+        providers = []
+        for item in (first, second):
+            attempt = self.store.get(Attempt, lease_by_item[item.work_item_id].attempt_id)
+            bundle = bundles[item.work_item_id]
+            request = WorkerRequest(
+                attempt_id=attempt.attempt_id, work_item_id=item.work_item_id, base_sha="base",
+                context_bundle=bundle, instruction_manifest=bundle.instruction_manifest,
+                output_schema={"type": "object"},
+                sandbox=WorkerSandbox(checkout_root=f"/tmp/{item.work_item_id}", read_roots=(f"/tmp/{item.work_item_id}",), writable_roots=(f"/tmp/{item.work_item_id}",)),
+                fencing_token=self.token,
+            )
+            provider = FakeWorkerProvider(scenarios={attempt.attempt_id: FakeWorkerScenario(status=ProviderResultStatus.RUNNING)})
+            self.coordinator.start_attempt_with_provider(attempt.attempt_id, request, provider)
+            providers.append(provider)
+
+        second_before = lease_by_item[second.work_item_id]
+        observed_second_renewed: list[bool] = []
+        first_reconcile = providers[0].reconcile
+        second_reconcile = providers[1].reconcile
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_completed = threading.Event()
+
+        def observe_batch_renewal(handle):
+            current = self.store.active_lease(second.work_item_id)
+            observed_second_renewed.append(current is not None and current.expires_at > second_before.expires_at)
+            first_started.set()
+            release_first.wait(timeout=2)
+            return first_reconcile(handle)
+
+        def observe_second_reconcile(handle):
+            result = second_reconcile(handle)
+            second_completed.set()
+            return result
+
+        providers[0].reconcile = observe_batch_renewal  # type: ignore[method-assign]
+        providers[1].reconcile = observe_second_reconcile  # type: ignore[method-assign]
+        now = min(lease.expires_at for lease in leases) - timedelta(seconds=0.5)
+        failures: list[BaseException] = []
+
+        def maintain() -> None:
+            try:
+                self.coordinator.maintenance_tick(now=now)
+            except BaseException as exc:
+                failures.append(exc)
+
+        maintenance = threading.Thread(target=maintain)
+        maintenance.start()
+        self.assertTrue(first_started.wait(timeout=1))
+        try:
+            self.assertTrue(second_completed.wait(timeout=0.5))
+            self.assertFalse(release_first.wait(timeout=2.2))
+        finally:
+            release_first.set()
+            maintenance.join(timeout=3)
+
+        self.assertFalse(maintenance.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(observed_second_renewed, [True])
+        for item in (first, second):
+            renewed = self.store.active_lease(item.work_item_id)
+            self.assertIsNotNone(renewed)
+            assert renewed is not None
+            self.assertGreater(renewed.expires_at, lease_by_item[item.work_item_id].expires_at)
+            self.assertGreater(renewed.expires_at, self.coordinator.scheduler.clock())
 
     def test_provider_reconcile_checks_durable_generation_before_provider_call(self) -> None:
         contract = self._contract()
