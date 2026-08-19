@@ -8,6 +8,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from agent_dev_platform.control_plane.migrations import apply_migrations, configure_connection
+
 from agent_dev_platform.models import (
     AuditLog,
     DevelopmentTask,
@@ -33,6 +35,7 @@ class SQLiteStore:
     def initialize(self) -> None:
         with self._lock:
             connection = self._connect()
+            configure_connection(connection, busy_timeout_ms=5_000)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS entities (
@@ -54,6 +57,7 @@ class SQLiteStore:
                 )
                 """
             )
+            apply_migrations(connection)
             connection.commit()
 
     def close(self) -> None:
@@ -79,8 +83,25 @@ class SQLiteStore:
 
     def save_project(self, project: Project) -> Project:
         project.validate()
-        self._save_entity("project", project.project_id, project.to_dict())
-        self.record("project.saved", project.project_id, project.to_dict())
+        payload = project.to_dict()
+        with self._lock:
+            connection = self._connect()
+            try:
+                self._write_entity(connection, "project", project.project_id, payload)
+                apply_migrations(connection, legacy_project_id=project.project_id)
+                self._write_audit_log(
+                    connection,
+                    AuditLog(
+                        event_type="project.saved",
+                        entity_id=project.project_id,
+                        payload=payload,
+                    ),
+                )
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
         return project
 
     def get_project(self, project_id: str) -> Project:
@@ -159,23 +180,43 @@ class SQLiteStore:
     def record(self, event_type: str, entity_id: str, payload: dict[str, Any]) -> None:
         with self._lock:
             log = AuditLog(event_type=event_type, entity_id=entity_id, payload=payload)
-            self._connect().execute(
-                "INSERT INTO audit_logs (event_type, entity_id, payload, created_at) VALUES (?, ?, ?, ?)",
-                (event_type, entity_id, json.dumps(payload, sort_keys=True), log.created_at.isoformat()),
-            )
-            self._connect().commit()
+            connection = self._connect()
+            self._write_audit_log(connection, log)
+            connection.commit()
 
     def _save_entity(self, kind: str, entity_id: str, payload: dict[str, Any]) -> None:
         with self._lock:
-            self._connect().execute(
-                """
-                INSERT INTO entities (kind, entity_id, payload)
-                VALUES (?, ?, ?)
-                ON CONFLICT(kind, entity_id) DO UPDATE SET payload = excluded.payload
-                """,
-                (kind, entity_id, json.dumps(payload, sort_keys=True)),
-            )
-            self._connect().commit()
+            connection = self._connect()
+            self._write_entity(connection, kind, entity_id, payload)
+            connection.commit()
+
+    @staticmethod
+    def _write_entity(
+        connection: sqlite3.Connection,
+        kind: str,
+        entity_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO entities (kind, entity_id, payload)
+            VALUES (?, ?, ?)
+            ON CONFLICT(kind, entity_id) DO UPDATE SET payload = excluded.payload
+            """,
+            (kind, entity_id, json.dumps(payload, sort_keys=True)),
+        )
+
+    @staticmethod
+    def _write_audit_log(connection: sqlite3.Connection, log: AuditLog) -> None:
+        connection.execute(
+            "INSERT INTO audit_logs (event_type, entity_id, payload, created_at) VALUES (?, ?, ?, ?)",
+            (
+                log.event_type,
+                log.entity_id,
+                json.dumps(log.payload, sort_keys=True),
+                log.created_at.isoformat(),
+            ),
+        )
 
     def _load_entity(self, kind: str, entity_id: str) -> dict[str, Any]:
         row = self._connect().execute(

@@ -15,6 +15,12 @@ Agents run on the local control plane. Remote test machines are execution target
 - `sqlite_store`: SQLite persistence used by the local control service before PostgreSQL is introduced.
 - `control_service`: Framework-neutral business API reused by HTTP, FastAPI, CLI, and Feishu adapters.
 - `http_server`: Standard-library HTTP server for local smoke tests without installing external dependencies.
+- `interfaces.daemon`: loopback-only single-writer daemon with token and endpoint discovery.
+- `interfaces.cli` / `interfaces.mcp_bridge`: stateless CLI and MCP JSON-RPC stdio bridge over the same authenticated command boundary. The bridge retains a legacy line-protocol compatibility path for older local scripts.
+- `execution.integrator` / `execution.verification`: repository-serialized integration and evidence gates.
+- `execution.providers` / `control_service.worker_start`: provider execution is started only after a durable lease, confirmed clean Git baseline, isolated Checkout, frozen ContextBundle and fencing token are assembled.
+
+Workspace migration is exposed through `workspace_export` and `workspace_import` commands. Import is intentionally pathless until the caller supplies explicit repository rebind paths; secrets, absolute paths, Checkout rows and local caches are never part of the portable package.
 
 ## MVP State Flow
 

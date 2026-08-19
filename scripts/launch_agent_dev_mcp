@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+
+plugin_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [ ! -d "$plugin_root/src/agent_dev_platform" ]; then
+  printf '%s\n' 'Agent Dev MCP could not find bundled Python sources.' >&2
+  exit 66
+fi
+
+case "${PYTHONPATH:-}" in
+  "") PYTHONPATH="$plugin_root/src" ;;
+  *) PYTHONPATH="$plugin_root/src:$PYTHONPATH" ;;
+esac
+export PYTHONPATH
+
+launch_if_supported() {
+  python_path=$1
+  shift
+  if [ -x "$python_path" ] && "$python_path" -c \
+    'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' \
+    >/dev/null 2>&1
+  then
+    exec "$python_path" -m agent_dev_platform.interfaces.mcp_bridge "$@"
+  fi
+}
+
+if [ -n "${AGENT_DEV_PYTHON:-}" ]; then
+  launch_if_supported "$AGENT_DEV_PYTHON" "$@"
+  printf '%s\n' 'Agent Dev MCP requires Python 3.12 or newer.' >&2
+  exit 127
+fi
+
+if python_path=$(command -v python3 2>/dev/null); then
+  launch_if_supported "$python_path" "$@"
+fi
+for python_path in /usr/bin/python3.12 /usr/local/bin/python3.12 /usr/bin/python3 /usr/local/bin/python3
+do
+  launch_if_supported "$python_path" "$@"
+done
+
+printf '%s\n' 'Agent Dev MCP requires Python 3.12 or newer.' >&2
+exit 127

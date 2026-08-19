@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -77,6 +78,22 @@ class SQLiteStoreTests(unittest.TestCase):
 
             self.assertEqual(errors, [])
             self.assertEqual(store.get_project("project_thread").name, "Threaded")
+            store.close()
+
+    def test_initialize_also_prepares_control_plane_schema_without_changing_legacy_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.sqlite"
+            store = SQLiteStore(db_path)
+            store.initialize()
+            store.save_project(Project("project_1", "Legacy", "git@example.com:legacy.git"))
+            store.initialize()
+
+            connection = sqlite3.connect(db_path)
+            self.addCleanup(connection.close)
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("schema_migrations", tables)
+            self.assertIn("workspaces", tables)
+            self.assertEqual(store.get_project("project_1").name, "Legacy")
             store.close()
 
 

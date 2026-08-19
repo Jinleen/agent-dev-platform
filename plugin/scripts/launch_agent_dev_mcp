@@ -1,0 +1,71 @@
+#!/bin/sh
+set -eu
+
+supports_agent_dev() {
+  python_path=$1
+  [ -x "$python_path" ] && "$python_path" -c \
+    'import sys, agent_dev_platform; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' \
+    >/dev/null 2>&1
+}
+
+if [ -z "${HOME:-}" ] && [ -z "${AGENT_DEV_INSTALL_ROOT:-}" ] && \
+  [ -n "${AGENT_DEV_PYTHON:-}" ]; then
+  if supports_agent_dev "$AGENT_DEV_PYTHON"; then
+    exec "$AGENT_DEV_PYTHON" -m agent_dev_platform.interfaces.mcp_bridge "$@"
+  fi
+  printf '%s\n' 'AGENT_DEV_PYTHON must be Python 3.12+ with agent-dev-platform installed.' >&2
+  exit 127
+fi
+
+if [ -n "${AGENT_DEV_INSTALL_ROOT:-}" ]; then
+  install_root=$AGENT_DEV_INSTALL_ROOT
+else
+  home_config=${HOME:?HOME is required}/.config/agent-dev-platform/install-root
+  xdg_config=${XDG_CONFIG_HOME:-}/agent-dev-platform/install-root
+  if [ -n "${XDG_CONFIG_HOME:-}" ] && [ -f "$xdg_config" ] && [ ! -L "$xdg_config" ]; then
+    IFS= read -r install_root < "$xdg_config"
+  elif [ -f "$home_config" ] && [ ! -L "$home_config" ]; then
+    IFS= read -r install_root < "$home_config"
+  else
+    install_root=${XDG_DATA_HOME:-$HOME/.local/share}/agent-dev-platform
+  fi
+fi
+if [ -z "${AGENT_DEV_DATA_DIR:-}" ] && [ -f "$install_root/.agent-dev-data-dir" ] && \
+  [ ! -L "$install_root/.agent-dev-data-dir" ]; then
+  IFS= read -r AGENT_DEV_DATA_DIR < "$install_root/.agent-dev-data-dir"
+  export AGENT_DEV_DATA_DIR
+fi
+if [ -z "${AGENT_DEV_DB_PATH:-}" ] && [ -f "$install_root/.agent-dev-db-path" ] && \
+  [ ! -L "$install_root/.agent-dev-db-path" ]; then
+  IFS= read -r AGENT_DEV_DB_PATH < "$install_root/.agent-dev-db-path"
+  export AGENT_DEV_DB_PATH
+fi
+if [ -z "${AGENT_DEV_ENDPOINT_PATH:-}" ] && \
+  [ -f "$install_root/.agent-dev-endpoint-path" ] && \
+  [ ! -L "$install_root/.agent-dev-endpoint-path" ]; then
+  IFS= read -r AGENT_DEV_ENDPOINT_PATH < "$install_root/.agent-dev-endpoint-path"
+  export AGENT_DEV_ENDPOINT_PATH
+fi
+if [ -n "${AGENT_DEV_PYTHON:-}" ]; then
+  if supports_agent_dev "$AGENT_DEV_PYTHON"; then
+    exec "$AGENT_DEV_PYTHON" -m agent_dev_platform.interfaces.mcp_bridge "$@"
+  fi
+  printf '%s\n' 'AGENT_DEV_PYTHON must be Python 3.12+ with agent-dev-platform installed.' >&2
+  exit 127
+fi
+runtime_root=$install_root/venv
+if [ -f "$install_root/.agent-dev-runtime-path" ] && \
+  [ ! -L "$install_root/.agent-dev-runtime-path" ]; then
+  IFS= read -r runtime_root < "$install_root/.agent-dev-runtime-path"
+fi
+managed_python=$runtime_root/bin/python
+if supports_agent_dev "$managed_python"; then
+  exec "$managed_python" -m agent_dev_platform.interfaces.mcp_bridge "$@"
+fi
+
+if command -v agent-dev-mcp >/dev/null 2>&1; then
+  exec agent-dev-mcp "$@"
+fi
+
+printf '%s\n' 'Agent Dev Platform runtime is not installed. Run scripts/install_local.sh first.' >&2
+exit 127

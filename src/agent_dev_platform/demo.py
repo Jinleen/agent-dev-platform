@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
 from agent_dev_platform.agents.stubs import PlannerAgentStub, ReviewerAgentStub, TesterAgentStub
 from agent_dev_platform.integrations.feishu import MemoryFeishuClient
 from agent_dev_platform.models import Project, TestResult, TestResultStatus
@@ -44,7 +47,11 @@ def run_demo() -> None:
         branch="agent/demo-task",
         commit_sha="abc123demo",
     )
-    invocation = orchestrator.runner_protocol.build_invocation(job, "/tmp/agent-dev-platform-job.json")
+    with tempfile.TemporaryDirectory(prefix="agent-dev-platform-demo-") as payload_root:
+        payload_dir = Path(payload_root)
+        invocation = RemoteRunnerProtocol("scripts/remote", payload_dir=payload_dir).build_invocation(
+            job, str(payload_dir / "agent-dev-platform-job.json")
+        )
     updated = orchestrator.receive_test_result(
         TestResult(
             job_id=job.job_id,
@@ -60,7 +67,8 @@ def run_demo() -> None:
     print(f"task_id={updated.task_id}")
     print(f"task_status={updated.status.value}")
     print(f"test_job_id={job.job_id}")
-    print(f"runner_command={' '.join(invocation.argv)}")
+    script_display = str(Path(invocation.argv[1]).relative_to(Path.cwd())) if Path(invocation.argv[1]).is_relative_to(Path.cwd()) else invocation.argv[1]
+    print(f"runner_command={' '.join((invocation.argv[0], script_display, invocation.argv[2]))}")
     print(f"feishu_cards={len(feishu.sent_cards)}")
 
 
